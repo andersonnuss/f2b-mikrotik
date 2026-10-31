@@ -13,6 +13,9 @@ A configuracao editavel fica no banco SQLite (f2b_store.py); o agente percebe as
     operador  - + desbanir e blacklist
     admin     - + whitelist, roteadores, configuracoes, usuarios e auditoria
 
+Entrar com Google (opcional): OAuth 2.0 / OpenID Connect, so para usuarios ativos cujo e-mail
+cadastrado e o da conta Google (f2b_google.py; credenciais em [web] google_client_id/secret).
+
 Sem dependencias externas (Python 3.7+).
 
     python3 f2b_web.py -c /etc/f2b-mikrotik/config.ini [--port 8088]
@@ -35,11 +38,12 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import f2b_geo  # noqa: E402
+import f2b_google  # noqa: E402
 import f2b_mikrotik as core  # noqa: E402
 import f2b_store  # noqa: E402
 
@@ -52,6 +56,7 @@ PRIVATE_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
 MAX_BODY = 64 * 1024
 QUERY_TIMEOUT = 5.0  # o painel nao espera um roteador fora do ar pelo timeout inteiro do agente
 COOKIE = "f2b_session"
+OAUTH_COOKIE = "f2b_oauth"  # login com Google em andamento (so vale em /auth/google)
 SESSION_IDLE = 8 * 3600
 ROLE_RANK = {"leitura": 0, "operador": 1, "admin": 2}
 EXPIRY_CHOICES = {0, 3600, 6 * 3600, 86400, 7 * 86400, 30 * 86400, 90 * 86400}
@@ -183,6 +188,8 @@ class Panel:
         self.geo_file = web.get("geo_file").strip() or f2b_geo.DEFAULT_FILE
         self.ipinfo_url = web.get("ipinfo_url").strip() or None
         self.geo = self.geo_updater = self.ipinfo = None
+        self.google = f2b_google.GoogleAuth(web.get("google_client_id"), web.get("google_client_secret"),
+                                            web.get("public_url"))
         self._geo_sig = None
         self.apply_settings()
 
@@ -760,6 +767,7 @@ class Handler(BaseHTTPRequestHandler):
     sessions = Sessions()
     limiter = LoginLimiter()
     secure_cookie = False
+    scheme = "http"
 
     def log_message(self, fmt, *args):
         log.debug("%s %s", self.client_address[0], fmt % args)
@@ -775,7 +783,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
         for k, v in (extra or {}).items():
-            self.send_header(k, v)
+            for item in (v if isinstance(v, list) else [v]):
+                self.send_header(k, item)
 
     def _send(self, status, body, ctype, extra=None):
         self._headers(status, ctype, len(body), extra)
@@ -795,10 +804,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, "arquivo %s nao encontrado" % name)
         self._send(200, body, ctype)
 
-    def _cookie_token(self):
+    def _cookie_token(self, name=COOKIE):
         for part in self.headers.get("Cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == COOKIE:
+            if k == name:
                 return v
         return None
 
@@ -847,6 +856,11 @@ class Handler(BaseHTTPRequestHandler):
                                    {"motivo": "muitas tentativas"}, self.ip)
             raise ApiError(429, "muitas tentativas de login; tente de novo em %d min" % (wait // 60 + 1))
         user = self.panel.store.authenticate(data.get("username"), data.get("password"))
+        if user is None and self.panel.store.is_google_only(self.panel.store.get_user_by_login(data.get("username"))):
+            self.limiter.fail(self.ip)
+            self.panel.store.audit(str(data.get("username", ""))[:40], "login.falha", "",
+                                   {"motivo": "senha em usuario que entra com o Google"}, self.ip)
+            raise ApiError(401, "este usuario entra com a conta Google: use o botao \"Entrar com Google\"")
         if user is None:
             self.limiter.fail(self.ip)
             self.panel.store.audit(str(data.get("username", ""))[:40] or "?", "login.falha", "", None, self.ip)
@@ -854,24 +868,85 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(1)  # freia forca bruta
             raise ApiError(401, "usuario ou senha incorretos")
         token = self.sessions.create(user["username"])
-        self.panel.store.audit(user["username"], "login.ok", "", None, self.ip)
+        self.panel.store.audit(user["username"], "login.ok", "", {"via": "senha"}, self.ip)
         return self._json(200, self._me(user), self._set_cookie(token))
 
     @staticmethod
     def _me(user):
-        return {"username": user["username"], "name": user["name"], "role": user["role"],
-                "role_label": f2b_store.ROLE_LABEL[user["role"]]}
+        return {"username": user["username"], "name": user["name"], "email": user["email"], "role": user["role"],
+                "role_label": f2b_store.ROLE_LABEL[user["role"]],
+                "access": "google" if f2b_store.ConfigStore.is_google_only(user) else "senha"}
+
+    # -- entrar com Google ----------------------------------------------------------
+    def _oauth_cookie(self, token, clear=False):
+        # Lax (e nao Strict): a volta do Google e uma navegacao vinda de outro site
+        attrs = "Path=/auth/google; HttpOnly; SameSite=Lax" + ("; Secure" if self.secure_cookie else "")
+        return "%s=%s; Max-Age=%d; %s" % (OAUTH_COOKIE, "" if clear else token,
+                                          0 if clear else f2b_google.PENDING_TTL, attrs)
+
+    def _redirect(self, location, cookies=None):
+        return self._send(302, b"", "text/plain", dict({"Location": location},
+                                                       **({"Set-Cookie": cookies} if cookies else {})))
+
+    def _login_failed(self, code, reason, actor="?"):
+        self.panel.store.audit(actor, "login.falha", "", {"via": "google", "motivo": reason}, self.ip)
+        log.warning("login com Google recusado de %s: %s", self.ip, reason)
+        return self._redirect("/login?google=" + quote(code), [self._oauth_cookie("", clear=True)])
+
+    def h_google_start(self):
+        google = self.panel.google
+        if not google.configured:
+            return self._redirect("/login")
+        other = google.other_address(self.headers.get("Host"), "/auth/google")
+        if other:  # o cookie do login precisa ser do endereco para onde o Google volta
+            return self._redirect(other)
+        token, url = google.start(self.headers.get("Host") or "", self.scheme)
+        return self._redirect(url, [self._oauth_cookie(token)])
+
+    def h_google_return(self, query):
+        google = self.panel.google
+        if not google.configured:
+            return self._redirect("/login")
+        try:
+            account = google.finish(self._cookie_token(OAUTH_COOKIE), {k: v[0] for k, v in query.items()})
+        except f2b_google.GoogleError as e:
+            return self._login_failed(e.code, "%s (%s)" % (e, e.reason))
+        user = self.panel.store.get_user_by_email(account["email"])
+        if user is None:
+            return self._login_failed("nao_cadastrado", "conta Google %s nao cadastrada" % account["email"],
+                                      account["email"])
+        if not user["enabled"]:
+            return self._login_failed("desativado", "usuario desativado", user["username"])
+        token = self.sessions.create(user["username"])
+        self.panel.store.touch_login(user["username"])
+        self.panel.store.audit(user["username"], "login.ok", "", {"via": "google", "email": account["email"]}, self.ip)
+        # o cookie da sessao e SameSite=Strict: numa navegacao vinda do Google ele ainda nao seria enviado
+        # num redirecionamento direto para "/". Esta pagina abre o painel a partir do proprio site.
+        body = (b'<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">'
+                b'<meta http-equiv="refresh" content="0;url=/"><title>Entrando...</title></head>'
+                b'<body><p><a href="/">Abrir o painel</a></p></body></html>')
+        return self._send(200, body, "text/html; charset=utf-8",
+                          {"Set-Cookie": [self._set_cookie(token)["Set-Cookie"], self._oauth_cookie("", clear=True)]})
+
+    def h_login_options(self):
+        return self._json(200, {"google": self.panel.google.configured})
 
     # -- rotas --------------------------------------------------------------------
     def _dispatch(self):
         url = urlparse(self.path)
-        path, query = url.path, parse_qs(url.query)
+        path, query = unquote(url.path), parse_qs(url.query)  # usuarios podem ter @ e + (vem como %40, %2B)
         method = "GET" if self.command == "HEAD" else self.command
         try:
             if method == "GET" and path in PUBLIC_FILES:
                 return self._static(*PUBLIC_FILES[path])
             if method == "POST" and path == "/api/login":
                 return self._login()
+            if method == "GET" and path == "/api/login/options":
+                return self.h_login_options()
+            if method == "GET" and path == "/auth/google":
+                return self.h_google_start()
+            if method == "GET" and path == f2b_google.CALLBACK_PATH:
+                return self.h_google_return(query)
             user = self._current_user()
             if user is None:
                 if method == "GET" and not path.startswith("/api/"):
@@ -977,16 +1052,22 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, _err(self.panel.update_settings, self._body(), user["username"], self.ip))
 
     def h_users(self, _u, _q):
-        return self._json(200, {"users": self.panel.store.users(), "roles": f2b_store.ROLE_LABEL})
+        return self._json(200, {"users": self.panel.store.users(), "roles": f2b_store.ROLE_LABEL,
+                                "google": self.panel.google.configured})
 
     def h_user_add(self, user, _q):
-        _err(self.panel.store.create_user, self._body(), user["username"], self.ip)
-        return self._json(201, {"ok": True})
+        username = _err(self.panel.store.create_user, self._body(), user["username"], self.ip)
+        return self._json(201, {"ok": True, "username": username})
 
     def h_user_put(self, user, _q, username):
         data = self._body()
+        mine = username.lower() == user["username"].lower()
+        if mine and data.get("access") == "google" and not self.panel.store.is_google_only(user) \
+                and not self.panel.google.configured:
+            raise ApiError(409, "o login com Google ainda nao esta configurado no servidor ([web] google_client_id "
+                                "no config.ini). Se mudar agora, voce nao conseguira entrar.")
         diff = _err(self.panel.store.update_user, username, data, user["username"], self.ip)
-        if diff and ("ativo" in diff or "papel" in diff or "senha" in diff):
+        if diff and ("ativo" in diff or "papel" in diff or "senha" in diff or "acesso" in diff):
             # perdeu acesso, mudou de papel ou teve a senha redefinida: derruba as sessoes dele
             keep = self._cookie_token() if username.lower() == user["username"].lower() else None
             self.sessions.drop_user(username, keep=keep)
@@ -1101,8 +1182,13 @@ def main():
         server.socket = ctx.wrap_socket(server.socket, server_side=True)
         scheme = "https"
         Handler.secure_cookie = True
+    Handler.scheme = scheme
     Handler.panel.store.audit("sistema", "painel.iniciado", "%s://%s:%s" % (scheme, bind, port), None)
     log.info("f2b-mikrotik web %s em %s://%s:%s/", core.__version__, scheme, bind, port)
+    google = Handler.panel.google
+    if google.configured:
+        log.info("entrar com Google ativo; endereco de retorno: %s", google.public_url + f2b_google.CALLBACK_PATH
+                 if google.public_url else "%s://<endereco acessado>%s" % (scheme, f2b_google.CALLBACK_PATH))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

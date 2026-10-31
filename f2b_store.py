@@ -61,7 +61,13 @@ def parse_duration(text):
 SECRET_MASK = "********"
 DURATION_RE = re.compile(r"^(\d+[smhdw])+$")
 HOST_RE = re.compile(r"^[A-Za-z0-9.:\-\[\]]{1,253}$")
-USERNAME_RE = re.compile(r"^[A-Za-z0-9._@-]{2,40}$")
+# quem entra com o Google usa o proprio e-mail como usuario
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._@+-]{2,120}$")
+EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+# usuario que entra so com a conta Google: nao tem senha no painel. Este marcador nunca confere
+# com nenhuma senha digitada (check_password exige o formato pbkdf2_sha256$...).
+GOOGLE_ONLY = "!"
+ACCESS = ("google", "senha")
 
 
 class StoreError(Exception):
@@ -147,6 +153,13 @@ class ConfigStore:
                 ended INTEGER NOT NULL DEFAULT 1, released_by TEXT, released_at INTEGER, skip_until INTEGER);
             CREATE INDEX IF NOT EXISTS holds_release ON holds (ended, release_at);
         """)
+        # 2.2: e-mail do usuario (minusculo, unico), usado tambem para entrar com a conta Google
+        if "email" not in [r[1] for r in self.db.execute("PRAGMA table_info(users)")]:
+            try:
+                self.db.execute("ALTER TABLE users ADD COLUMN email TEXT")
+            except sqlite3.OperationalError:
+                pass  # o agente e o painel sobem juntos: o outro processo ja incluiu a coluna
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users (email) WHERE email IS NOT NULL")
 
     # -- infraestrutura -------------------------------------------------------------
     def query(self, sql, args=()):
@@ -491,12 +504,40 @@ class ConfigStore:
 
     # -- usuarios -------------------------------------------------------------------
     def users(self):
-        return self.query("SELECT username, name, role, enabled, created_at, created_by, updated_at, updated_by, "
-                          "last_login FROM users ORDER BY username")
+        return self.query("SELECT username, name, email, role, enabled, created_at, created_by, updated_at, "
+                          "updated_by, last_login, CASE WHEN password_hash = ? THEN 'google' ELSE 'senha' END "
+                          "AS access FROM users ORDER BY username", (GOOGLE_ONLY,))
 
     def get_user(self, username):
         rows = self.query("SELECT * FROM users WHERE username = ?", (username,))
         return rows[0] if rows else None
+
+    def get_user_by_login(self, login):
+        """Usuario pelo nome de usuario ou pelo e-mail cadastrado (o nome de usuario tem preferencia)."""
+        login = str(login or "").strip()
+        rows = self.query("SELECT * FROM users WHERE username = ? OR email = ? "
+                          "ORDER BY username = ? COLLATE NOCASE DESC LIMIT 1", (login, login.lower(), login))
+        return rows[0] if rows else None
+
+    def get_user_by_email(self, email):
+        rows = self.query("SELECT * FROM users WHERE email = ?", (str(email or "").strip().lower(),))
+        return rows[0] if rows else None
+
+    @staticmethod
+    def is_google_only(user):
+        return user is not None and user["password_hash"] == GOOGLE_ONLY
+
+    def _validate_email(self, email, current=None):
+        """E-mail opcional (em minusculas); nao pode repetir entre usuarios."""
+        email = str(email or "").strip().lower() or None
+        if email is None:
+            return None
+        if len(email) > 254 or not EMAIL_RE.match(email):
+            raise StoreError("e-mail invalido")
+        owner = self.get_user_by_email(email)
+        if owner is not None and (current is None or owner["username"].lower() != current.lower()):
+            raise StoreError("o e-mail %s ja esta cadastrado para o usuario %s" % (email, owner["username"]), 409)
+        return email
 
     def _admins(self, exclude=None):
         return [u for u in self.query("SELECT username FROM users WHERE role = 'admin' AND enabled = 1")
@@ -509,22 +550,35 @@ class ConfigStore:
         return password
 
     def create_user(self, data, actor, ip=""):
-        username = str(data.get("username") or "").strip()
+        """Forma de acesso (`access`): 'senha' (usuario e senha) ou 'google' (entra com a conta Google do
+        e-mail, sem senha no painel; o proprio e-mail vira o nome de usuario)."""
+        access = data.get("access") or "senha"
+        if access not in ACCESS:
+            raise StoreError("forma de acesso invalida")
+        email = self._validate_email(data.get("email"))
+        if access == "google":
+            if not email:
+                raise StoreError("informe o e-mail da conta Google (ex.: maria@gmail.com)")
+            username = email
+        else:
+            username = str(data.get("username") or "").strip()
         if not USERNAME_RE.match(username):
-            raise StoreError("usuario invalido: use 2 a 40 letras, numeros ou . _ @ -")
+            raise StoreError("usuario invalido: use 2 a 120 letras, numeros ou . _ @ + -")
         role = data.get("role") or "leitura"
         if role not in ROLES:
             raise StoreError("papel invalido")
-        password = self.validate_password(data.get("password"))
+        password_hash = GOOGLE_ONLY if access == "google" else hash_password(self.validate_password(data.get("password")))
         name = str(data.get("name") or "").strip()[:80]
         enabled = bool(data.get("enabled", True))
         with self._tx() as db:
             if db.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
                 raise StoreError("o usuario %s ja existe" % username, 409)
-            db.execute("INSERT INTO users (username, name, role, password_hash, enabled, created_at, created_by, "
-                       "updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (username, name, role, hash_password(password), int(enabled), now(), actor, now(), actor))
-        self.audit(actor, "usuario.criado", username, {"nome": name, "papel": role, "ativo": enabled}, ip)
+            db.execute("INSERT INTO users (username, name, email, role, password_hash, enabled, created_at, created_by, "
+                       "updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (username, name, email, role, password_hash, int(enabled), now(), actor, now(), actor))
+        self.audit(actor, "usuario.criado", username, {"nome": name, "email": email, "papel": role, "ativo": enabled,
+                                                      "acesso": access}, ip)
+        return username
 
     def update_user(self, username, data, actor, ip=""):
         user = self.get_user(username)
@@ -535,6 +589,15 @@ class ConfigStore:
             raise StoreError("papel invalido")
         enabled = bool(data.get("enabled", user["enabled"]))
         name = str(data.get("name", user["name"]) or "").strip()[:80]
+        email = self._validate_email(data.get("email", user["email"]), current=user["username"])
+        old_access = "google" if self.is_google_only(user) else "senha"
+        access = data.get("access") or old_access
+        if access not in ACCESS:
+            raise StoreError("forma de acesso invalida")
+        if access == "google" and not email:
+            raise StoreError("para entrar com o Google, informe o e-mail da conta Google")
+        if access == "senha" and old_access == "google" and not data.get("password"):
+            raise StoreError("para entrar com usuario e senha, defina uma senha")
         if user["role"] == "admin" and user["enabled"] and (role != "admin" or not enabled) \
                 and not self._admins(exclude=user["username"]):
             raise StoreError("nao e possivel: este e o ultimo administrador ativo", 409)
@@ -545,15 +608,23 @@ class ConfigStore:
             diff["ativo"] = [bool(user["enabled"]), enabled]
         if name != user["name"]:
             diff["nome"] = [user["name"], name]
+        if email != user["email"]:
+            diff["email"] = [user["email"], email]
+        if access != old_access:
+            diff["acesso"] = [old_access, access]
         new_hash = user["password_hash"]
-        if data.get("password"):
+        if access == "google":
+            new_hash = GOOGLE_ONLY
+        elif data.get("password"):
             new_hash = hash_password(self.validate_password(data["password"]))
-            diff["senha"] = "redefinida"
+            if old_access == "senha":
+                diff["senha"] = "redefinida"
         if not diff:
             return {}
         with self._tx() as db:
-            db.execute("UPDATE users SET name=?, role=?, enabled=?, password_hash=?, updated_at=?, updated_by=? "
-                       "WHERE username=?", (name, role, int(enabled), new_hash, now(), actor, user["username"]))
+            db.execute("UPDATE users SET name=?, email=?, role=?, enabled=?, password_hash=?, updated_at=?, "
+                       "updated_by=? WHERE username=?",
+                       (name, email, role, int(enabled), new_hash, now(), actor, user["username"]))
         self.audit(actor, "usuario.alterado", user["username"], diff, ip)
         return diff
 
@@ -571,6 +642,9 @@ class ConfigStore:
 
     def change_own_password(self, username, current, new, ip=""):
         user = self.get_user(username)
+        if self.is_google_only(user):
+            raise StoreError("voce entra com a conta Google %s: nao ha senha no painel. A senha e a da "
+                             "conta Google, trocada no proprio Google." % user["email"], 409)
         if user is None or not check_password(current or "", user["password_hash"]):
             self.audit(username, "senha.falha", username, {"motivo": "senha atual incorreta"}, ip)
             raise StoreError("senha atual incorreta", 403)
@@ -581,16 +655,20 @@ class ConfigStore:
         self.audit(username, "senha.alterada", username, None, ip)
 
     def authenticate(self, username, password):
-        """Retorna o usuario (dict) ou None. Nao audita: quem chama sabe o IP e o contexto."""
-        user = self.get_user(str(username or "").strip())
-        if user is None:
+        """Retorna o usuario (dict) ou None. Aceita o nome de usuario ou o e-mail cadastrado.
+        Nao audita: quem chama sabe o IP e o contexto."""
+        user = self.get_user_by_login(username)
+        if user is None or self.is_google_only(user):
             check_password(password or "", hash_password("x"))  # tempo parecido com usuario existente
             return None
         if not user["enabled"] or not check_password(password or "", user["password_hash"]):
             return None
-        with self.lock:
-            self.db.execute("UPDATE users SET last_login = ? WHERE username = ?", (now(), user["username"]))
+        self.touch_login(user["username"])
         return user
+
+    def touch_login(self, username):
+        with self.lock:
+            self.db.execute("UPDATE users SET last_login = ? WHERE username = ?", (now(), username))
 
     def reset_password(self, username, password, actor="terminal"):
         """Recuperacao pelo terminal: redefine (ou cria como admin) e reativa o usuario."""

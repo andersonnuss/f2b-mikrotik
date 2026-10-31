@@ -101,7 +101,7 @@ A importação é registrada na auditoria e no log. Depois dela, `routers.json`,
 
 ## Painel web
 
-Roda na porta **8088**, sem Node e sem dependências. O login é por sessão: o cookie é `HttpOnly` e `SameSite=Strict`, a sessão expira após 8 h sem uso, e há o botão **Sair**. Depois de 5 senhas erradas em 15 minutos, o IP fica bloqueado por 15 minutos.
+Roda na porta **8088**, sem Node e sem dependências. Cada pessoa entra **com a conta Google (Gmail), sem senha**, ou com usuário (ou e-mail) e senha; veja [Entrar com Google](#entrar-com-google). O login é por sessão: o cookie é `HttpOnly` e `SameSite=Strict`, a sessão expira após 8 h sem uso, e há o botão **Sair**. Depois de 5 senhas erradas em 15 minutos, o IP fica bloqueado por 15 minutos.
 
 ### Papéis
 
@@ -115,6 +115,34 @@ Roda na porta **8088**, sem Node e sem dependências. O login é por sessão: o 
 
 Cada usuário pode **trocar a própria senha**, e ao trocá-la suas outras sessões são encerradas. Desativar um usuário, mudar seu papel ou redefinir sua senha também derruba as sessões dele na hora. O sistema não deixa excluir, desativar ou rebaixar o **último administrador**.
 
+### Entrar com Google
+
+Ao cadastrar um usuário na aba **Usuários**, escolha a forma de acesso **"com a conta Google (Gmail), sem senha"** e informe o nome e o e-mail. A pessoa é identificada pelo e-mail, que vira o nome de usuário, e não tem senha no painel. Para entrar, ela clica em **Entrar com Google** e escolhe a conta. Também funciona com e-mail de Google Workspace (domínio próprio).
+
+Como funciona:
+- **Quem entra:** só contas cujo e-mail **verificado** pelo Google é igual ao e-mail de um usuário **ativo**. Ninguém cria acesso sozinho, e o papel (leitura, operador, administrador) continua sendo o do cadastro.
+- **Usuário e senha continuam valendo:** para quem não tem conta Google. O campo de login aceita também o e-mail cadastrado. Um usuário do Google que tenta entrar com senha é orientado a usar o botão.
+- **Trocar a forma de acesso:** na edição do usuário. Para passar de Google para senha é preciso definir uma senha. Para não ficar trancado do lado de fora, você só consegue mudar o **seu próprio** usuário para Google depois que o login com Google estiver configurado no servidor.
+- **Recuperação:** `--reset-password` vale também para um usuário do Google e o converte para usuário e senha.
+- **Segurança:** OAuth 2.0 / OpenID Connect com PKCE, `state` e `nonce`, sem bibliotecas extras. Os logins com Google e as tentativas recusadas ficam na auditoria (`login.ok` / `login.falha` com `via: google`).
+
+Para ativar, o painel precisa de um endereço **HTTPS** (o Google só aceita retorno HTTP em `localhost`): configure `[web] tls_cert` / `tls_key` ou use um proxy reverso.
+
+1. Em https://console.cloud.google.com crie um projeto (ex.: "f2b-mikrotik").
+2. *APIs e serviços → Tela de permissão OAuth* (ou *Google Auth Platform*): tipo **Externo**, nome do app e seu e-mail de suporte. Em *Público-alvo*, deixe em **Teste** e adicione os e-mails de quem vai usar como **usuários de teste** (até 100, sem verificação do Google). Escopos: só `openid`, `email` e `profile`.
+3. *Credenciais → Criar credenciais → ID do cliente OAuth*, tipo **Aplicativo da Web**, com o URI de redirecionamento autorizado `https://SEU-ENDERECO/auth/google/retorno` (ex.: `https://f2b.empresa.com.br/auth/google/retorno` ou `https://192.0.2.10:8088/auth/google/retorno`).
+4. Copie o ID e a chave secreta para o `/etc/f2b-mikrotik/config.ini`:
+   ```ini
+   [web]
+   public_url = https://f2b.empresa.com.br
+   google_client_id = ....apps.googleusercontent.com
+   google_client_secret = ...
+   ```
+   O `public_url` é obrigatório atrás de proxy reverso e recomendado sempre: o endereço de retorno é montado com ele, e um login começado por outro endereço (ex.: o IP local) é levado para ele antes de ir ao Google.
+5. Reinicie o painel (`systemctl restart f2b-mikrotik-web`). O botão aparece na tela de login, e o log do painel mostra o endereço de retorno em uso.
+
+As credenciais ficam no `config.ini` e não no painel pelo mesmo motivo dos caminhos de comandos: quem trocasse o `client_id` poderia apontar o login para um aplicativo próprio.
+
 ### Abas
 
 - **Este IP está bloqueado?** Diz em quais roteadores o IP está bloqueado e por quê: jail, blacklist (com a validade) ou dentro de uma rede bloqueada. Mostra também país, provedor e histórico. Avisa quando o IP deveria estar bloqueado e não está, ou quando está na whitelist, e traz botões para desbanir e para incluir na blacklist ou tirar dela.
@@ -122,7 +150,7 @@ Cada usuário pode **trocar a própria senha**, e ao trocá-la suas outras sess�
 - **Estatísticas:** bloqueios e desbloqueios por hora, IPs mais bloqueados, bloqueios por país e por jail, e os últimos eventos.
 - **Roteadores:** cadastrar, editar, testar a conexão e excluir MikroTiks. Todos recebem os mesmos bloqueios.
 - **Configurações:** intervalos, validade da entrada no roteador, jails replicadas, IPv6, **retenção no MikroTik**, retenção do histórico e da auditoria, fonte do país (RIRs ou ipinfo) e token do ipinfo. Também a **whitelist**, com inclusão e remoção.
-- **Usuários:** cadastrar, editar (papel, nome, ativo, nova senha) e excluir usuários.
+- **Usuários:** cadastrar, editar (forma de acesso, e-mail, papel, nome, ativo, nova senha) e excluir usuários.
 - **Auditoria:** a trilha completa, com filtros por usuário, tipo de ação, texto e período, e exportação em **CSV**.
 - **Log do agente:** as últimas linhas do `/var/log/f2b-mikrotik.log`.
 
@@ -146,8 +174,8 @@ Tudo fica registrado com data e hora, usuário, IP de origem, ação, alvo e det
 
 | Grupo | Ações |
 |---|---|
-| Acesso | `login.ok`, `login.falha`, `login.bloqueado`, `logout`, `acesso.negado` |
-| Usuários | `usuario.criado` / `alterado` / `removido` / `senha_redefinida`, `senha.alterada` / `falha` |
+| Acesso | `login.ok`, `login.falha` (com `via`: senha ou google), `login.bloqueado`, `logout`, `acesso.negado` |
+| Usuários | `usuario.criado` / `alterado` / `removido` / `senha_redefinida`, `senha.alterada` / `falha` (com e-mail e forma de acesso) |
 | Configuração | `config.alterada` (valor antigo → novo; o token aparece como `********`) |
 | Roteadores | `roteador.criado` / `alterado` / `removido` / `limpeza_falhou` |
 | Listas | `blacklist.incluido` / `removido` / `expirado`, `whitelist.incluido` / `removido` |
@@ -165,7 +193,7 @@ Se você perder a senha do admin, rode no servidor:
 sudo python3 /opt/f2b-mikrotik/f2b_mikrotik.py --reset-password admin
 ```
 
-O comando pede a nova senha. Se o usuário não existir, ele é criado como administrador. A ação é registrada na auditoria como feita pelo `terminal`.
+O comando pede a nova senha. Se o usuário não existir, ele é criado como administrador. Se ele entrava com o Google, passa a entrar com essa senha. A ação é registrada na auditoria como feita pelo `terminal`.
 
 ### HTTPS
 
@@ -180,7 +208,7 @@ Só o que não pode ser alterado pela web:
 | `[mikrotik]` | `address_list`, `comment_prefix` |
 | `[fail2ban]` | `client` (comando executado como root), `logfile` |
 | `[agent]` | `config_db`, `events_db`, `logfile`, `log_level`, `lockfile` |
-| `[web]` | `bind`, `port` (padrão 8088), `tls_cert`, `tls_key`, `geo_file` e `password` (senha **inicial** do admin, usada só na primeira subida) |
+| `[web]` | `bind`, `port` (padrão 8088), `tls_cert`, `tls_key`, `public_url`, `google_client_id`, `google_client_secret`, `geo_file` e `password` (senha **inicial** do admin, usada só na primeira subida) |
 
 ## Observabilidade
 

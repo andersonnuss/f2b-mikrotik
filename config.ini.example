@@ -39,5 +39,12 @@ password =
 ; HTTPS opcional (recomendado fora da rede interna): caminhos do certificado e da chave
 tls_cert =
 tls_key =
+; Endereco publico do painel (ex.: https://f2b.empresa.com.br). Necessario atras de proxy reverso:
+; e com ele que se monta o endereco de retorno do login com Google.
+public_url =
+; Entrar com Google (opcional). Sem os dois valores o botao nao aparece. Veja "Entrar com Google" no README.
+; Google Cloud Console -> APIs e servicos -> Credenciais -> ID do cliente OAuth (Aplicativo da Web)
+google_client_id =
+google_client_secret =
 ; tabela de paises (baixada das tabelas publicas dos RIRs)
 geo_file = /var/lib/f2b-mikrotik/geo.tsv.gz

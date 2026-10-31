@@ -214,6 +214,7 @@
         <button class="btn primary" id="user-add" type="button">+ Cadastrar usuário</button>
         <span class="muted small"><strong>leitura</strong>: só consulta · <strong>operador</strong>: também desbane e mexe na blacklist · <strong>administrador</strong>: tudo, inclusive whitelist, roteadores, configurações, usuários e auditoria</span>
       </div>
+      <p class="alert warn" id="users-google-off" hidden>Há usuários que entram com o Google, mas o login com Google ainda não está configurado no servidor. Até lá eles não conseguem entrar (veja “Entrar com Google” no README).</p>
       <div class="table-wrap"><table class="table" id="users-table"></table></div>
     </section>
 
@@ -301,15 +302,22 @@
     <form id="user-form" method="dialog" autocomplete="off">
       <h2 id="user-dialog-title">Cadastrar usuário</h2>
       <div class="form-grid">
-        <label>Usuário<input name="username" required pattern="[A-Za-z0-9._@\-]{2,40}" class="mono"></label>
+        <label class="span-2">Forma de acesso<select name="access">
+          <option value="google">com a conta Google (Gmail), sem senha</option>
+          <option value="senha">com usuário e senha</option>
+        </select></label>
         <label>Nome<input name="name" maxlength="80"></label>
+        <label>E-mail<input name="email" type="email" maxlength="254" autocapitalize="none" placeholder="ex.: maria@gmail.com"></label>
+        <label data-access="senha">Usuário<input name="username" pattern="[A-Za-z0-9._@+\-]{2,120}" class="mono"></label>
+        <label data-access="senha">Senha<input name="password" type="password" autocomplete="new-password" minlength="8"></label>
         <label>Papel<select name="role">
           <option value="leitura">somente leitura</option>
           <option value="operador">operador</option>
           <option value="admin">administrador</option>
         </select></label>
-        <label>Senha<input name="password" type="password" autocomplete="new-password" minlength="8"></label>
-        <label class="check-inline span-2"><input type="checkbox" name="enabled" checked> ativo</label>
+        <label class="check-inline"><input type="checkbox" name="enabled" checked> ativo</label>
+        <p class="hint span-2" data-access="google">A pessoa clica em “Entrar com Google” e escolhe a conta do e-mail acima. O e-mail vira o nome de usuário. Também vale e-mail de Google Workspace.</p>
+        <p class="alert warn span-2" id="user-google-off" hidden>O login com Google ainda não está configurado no servidor (<span class="mono">[web] google_client_id</span> no config.ini). Até lá, quem entra pelo Google não consegue entrar.</p>
       </div>
       <div id="user-error"></div>
       <div class="dialog-actions">

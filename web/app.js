@@ -931,15 +931,20 @@ const uform = $("#user-form");
 const U = (n) => uform.elements.namedItem(n);
 let usersCache = [];
 let editingUser = null;
+let googleConfigured = false;
 
 async function loadUsers() {
   try {
     const d = await api("/api/users");
     usersCache = d.users;
-    $("#users-table").innerHTML = `<thead><tr><th>usuário</th><th>nome</th><th>papel</th><th>situação</th><th>último acesso</th><th>criado</th><th></th></tr></thead><tbody>`
+    googleConfigured = !!d.google;
+    $("#users-google-off").hidden = googleConfigured || !d.users.some((u) => u.access === "google");
+    $("#users-table").innerHTML = `<thead><tr><th>usuário</th><th>nome</th><th>acesso</th><th>papel</th><th>situação</th><th>último acesso</th><th>criado</th><th></th></tr></thead><tbody>`
       + d.users.map((u) => `<tr>
         <td class="mono">${esc(u.username)}${u.username.toLowerCase() === me.username.toLowerCase() ? ' <span class="pill">você</span>' : ""}</td>
         <td>${esc(u.name)}</td>
+        <td class="nowrap">${u.access === "google" ? '<span class="pill google">Google</span>' : '<span class="pill">senha</span>'}${
+          u.email && u.email !== u.username ? ` <span class="small muted">${esc(u.email)}</span>` : ""}</td>
         <td><span class="pill ${u.role === "admin" ? "info" : ""}">${esc(d.roles[u.role] || u.role)}</span></td>
         <td>${u.enabled ? '<span class="st st-ok">ativo</span>' : '<span class="st st-warn">desativado</span>'}</td>
         <td class="nowrap small">${fmtTs(u.last_login)}</td>
@@ -953,22 +958,37 @@ async function loadUsers() {
   }
 }
 
+// forma de acesso: "google" (entra com a conta Google do e-mail, sem senha) ou "senha"
+function syncUserAccess() {
+  const google = U("access").value === "google";
+  $$("#user-form [data-access]").forEach((el) => { el.hidden = el.dataset.access !== (google ? "google" : "senha"); });
+  $("#user-google-off").hidden = !google || googleConfigured;
+  U("email").required = google;
+  U("username").required = !google && !editingUser;
+  // senha: obrigatoria ao cadastrar, ou ao trocar um usuario do Google para usuario e senha
+  const needsPassword = !google && (!editingUser || editingUser.access === "google");
+  U("password").required = needsPassword;
+  U("password").placeholder = needsPassword ? "mínimo 8 caracteres" : "em branco = manter a senha";
+}
+
 function openUserDialog(u) {
   editingUser = u || null;
   uform.reset();
   $("#user-error").innerHTML = "";
   $("#user-dialog-title").textContent = u ? `Editar ${u.username}` : "Cadastrar usuário";
   U("username").readOnly = !!u;
-  U("password").required = !u;
-  U("password").placeholder = u ? "em branco = manter a senha" : "mínimo 8 caracteres";
+  U("access").value = u ? u.access : "google";
   if (u) {
     U("username").value = u.username;
     U("name").value = u.name;
+    U("email").value = u.email || "";
     U("role").value = u.role;
     U("enabled").checked = !!u.enabled;
   }
+  syncUserAccess();
   udlg.showModal();
 }
+U("access").addEventListener("change", syncUserAccess);
 
 $("#user-add").addEventListener("click", () => openUserDialog(null));
 $("#user-cancel").addEventListener("click", () => udlg.close());
@@ -991,8 +1011,9 @@ $("#users-table").addEventListener("click", async (ev) => {
 
 uform.addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const body = { name: U("name").value.trim(), role: U("role").value, enabled: U("enabled").checked };
-  if (U("password").value) body.password = U("password").value;
+  const body = { name: U("name").value.trim(), role: U("role").value, enabled: U("enabled").checked,
+    access: U("access").value, email: U("email").value.trim().toLowerCase() };
+  if (body.access === "senha" && U("password").value) body.password = U("password").value;
   try {
     if (editingUser) {
       await api(`/api/users/${encodeURIComponent(editingUser.username)}`, { method: "PUT", body });
@@ -1153,6 +1174,7 @@ $("#refresh").addEventListener("click", loadOverview);
     return;  // sem sessao: api() ja levou para /login
   }
   applyRole();
+  $("#change-pass").hidden = me.access === "google";  // a senha e a da conta Google
   let tab = "overview";
   let auto = false;
   try {
