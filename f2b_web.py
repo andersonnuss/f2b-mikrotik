@@ -45,6 +45,7 @@ sys.path.insert(0, HERE)
 import f2b_geo  # noqa: E402
 import f2b_google  # noqa: E402
 import f2b_mikrotik as core  # noqa: E402
+import f2b_sources  # noqa: E402
 import f2b_store  # noqa: E402
 
 STATIC_DIR = os.path.join(HERE, "web")
@@ -60,6 +61,7 @@ OAUTH_COOKIE = "f2b_oauth"  # login com Google em andamento (so vale em /auth/go
 SESSION_IDLE = 8 * 3600
 ROLE_RANK = {"leitura": 0, "operador": 1, "admin": 2}
 EXPIRY_CHOICES = {0, 3600, 6 * 3600, 86400, 7 * 86400, 30 * 86400, 90 * 86400}
+MAX_STATS_HOURS = 366 * 24
 
 log = logging.getLogger("f2b-web")
 
@@ -281,17 +283,42 @@ class Panel:
                 "geo_provider": "ipinfo" if self.ipinfo is not None else "rir",
                 "ipinfo": self.ipinfo.status() if self.ipinfo is not None else None}
 
-    def stats(self, hours):
+    def _series(self, hours, country=None, jail=None):
+        """Bloqueios/desbloqueios por hora (ate 7 dias) ou por dia (local). Retorna (inicio, serie)."""
         now = int(time.time())
-        end = (now // 3600 + 1) * 3600
-        start = end - hours * 3600
-        buckets = {h: [0, 0] for h in range(start // 3600, end // 3600)}
-        for h, blocks, unblocks in self._events(
-                "SELECT ts / 3600, SUM(kind IN ('ban', 'bl-add')), SUM(kind IN ('unban', 'bl-del')) "
-                "FROM events WHERE ts >= ? GROUP BY ts / 3600", (start,)):
-            if h in buckets:
-                buckets[h] = [blocks, unblocks]
-        series = [{"ts": h * 3600, "blocks": b, "unblocks": u} for h, (b, u) in sorted(buckets.items())]
+        if hours <= 168:
+            end = (now // 3600 + 1) * 3600
+            start = end - hours * 3600
+            bucket_sql = "ts / 3600"
+            keys = [(h, h * 3600) for h in range(start // 3600, end // 3600)]
+        else:
+            today = time.localtime(now)
+            days = [int(time.mktime((today.tm_year, today.tm_mon, today.tm_mday - i, 0, 0, 0, 0, 0, -1)))
+                    for i in range(hours // 24 - 1, -1, -1)]
+            start = days[0]
+            bucket_sql = "date(ts, 'unixepoch', 'localtime')"
+            keys = [(time.strftime("%Y-%m-%d", time.localtime(d)), d) for d in days]
+        where, args = "ts >= ?", [start]
+        if jail:
+            where += " AND jail = ?"
+            args.append(jail)
+        counts = {k: [0, 0] for k, _ in keys}
+        sums = "SUM(kind IN ('ban', 'bl-add')), SUM(kind IN ('unban', 'bl-del'))"
+        if country:  # o pais nao esta no historico: agrupa por IP e filtra aqui
+            rows = self._events("SELECT %s, ip, %s FROM events WHERE %s GROUP BY 1, ip" % (bucket_sql, sums, where),
+                                tuple(args))
+            rows = [(k, b, u) for k, ip, b, u in rows if (self.country(ip) or "??") == country]
+        else:
+            rows = self._events("SELECT %s, %s FROM events WHERE %s GROUP BY 1" % (bucket_sql, sums, where), tuple(args))
+        for k, b, u in rows:
+            if k in counts:
+                counts[k][0] += b or 0
+                counts[k][1] += u or 0
+        return start, [{"ts": ts, "blocks": counts[k][0], "unblocks": counts[k][1]} for k, ts in keys]
+
+    def stats(self, hours, country=None, jail=None):
+        now = int(time.time())
+        start, series = self._series(hours, country, jail)
 
         def count(kinds, since):
             marks = ",".join("?" * len(kinds))
@@ -299,12 +326,14 @@ class Panel:
                                tuple(kinds) + (since,))
             return row[0][0] if row else 0
 
-        blocks = sum(s["blocks"] for s in series)
-        unblocks = sum(s["unblocks"] for s in series)
+        # os totais sao do periodo inteiro; o filtro de pais/jail vale so para o grafico
+        blocks = count(core.EventStore.BLOCK_KINDS, start)
+        unblocks = count(core.EventStore.UNBLOCK_KINDS, start)
         peak = max(series, key=lambda s: s["blocks"]) if series else None
         totals = {"blocks_1h": count(core.EventStore.BLOCK_KINDS, now - 3600),
                   "unblocks_1h": count(core.EventStore.UNBLOCK_KINDS, now - 3600),
                   "blocks": blocks, "unblocks": unblocks, "avg_per_hour": round(blocks / hours, 1),
+                  "avg_per_day": round(blocks / max(1, hours / 24), 1),
                   "peak_ts": peak["ts"] if peak and peak["blocks"] else None,
                   "peak_blocks": peak["blocks"] if peak else 0}
 
@@ -324,7 +353,8 @@ class Panel:
         recent = self._events("SELECT ts, kind, ip, jail FROM events WHERE kind != 'restore' "
                               "ORDER BY ts DESC, rowid DESC LIMIT 30")
         return {
-            "hours": hours, "series": series, "totals": totals, "unique_ips": len(per_ip),
+            "hours": hours, "bucket": "hour" if hours <= 168 else "day", "series": series,
+            "filter": {"country": country, "jail": jail}, "totals": totals, "unique_ips": len(per_ip),
             "top_ips": [{"ip": ip, "blocks": n, "last": last, "jails": (j or "").split(","),
                          "total": all_time.get(ip, (n, last))[0], "country": self.country(ip)}
                         for ip, n, last, j in top_ips],
@@ -360,7 +390,8 @@ class Panel:
         return None
 
     def _sources(self):
-        """Fail2ban, blacklist e o conjunto desejado, sem tocar nos roteadores."""
+        """Fail2ban local, fontes externas, blacklist e o conjunto desejado, sem tocar nos roteadores.
+        Retorna (f2b, bl, per_jail, blacklist, desejado, jails replicadas)."""
         a = self.agent
         f2b = {"ok": True, "error": None, "jails": []}
         try:
@@ -368,10 +399,17 @@ class Panel:
             banned = a._from_fail2ban(per_jail)
             for jail in sorted(per_jail):
                 f2b["jails"].append({"name": jail, "replicated": not a.f2b.jails or jail in a.f2b.jails,
-                                     "ips": sorted(per_jail[jail], key=sort_key)})
+                                     "ips": sorted(per_jail[jail], key=sort_key), "source": ""})
         except core.Fail2banError as e:
             f2b.update(ok=False, error=str(e))
             per_jail, banned = {}, {}
+        for item in a.remote_per_jail():  # fontes externas: jails como "sshd@web01"
+            per_jail[item["jail"]] = item["ips"]
+            f2b["jails"].append({"name": item["jail"], "replicated": item["replicated"], "source": item["source"],
+                                 "ips": sorted(item["ips"], key=sort_key)})
+        for key, (ip, jails) in a._from_sources().items():
+            banned.setdefault(key, (ip, set()))[1].update(jails)
+        replicated = {j["name"] for j in f2b["jails"] if j["replicated"]}
         blacklist = a._blacklist()
         items = []
         for row in self.store.blacklist():
@@ -379,7 +417,7 @@ class Panel:
             items.append(dict(row, ignored=self._skip_reason(entry)))
         bl = {"ok": True, "error": None, "entries": sorted(blacklist, key=sort_key),
               "items": sorted(items, key=lambda i: sort_key(i["entry"]))}
-        return f2b, bl, per_jail, blacklist, a._merge(banned, blacklist, a._holds())
+        return f2b, bl, per_jail, blacklist, a._merge(banned, blacklist, a._holds()), replicated
 
     def holds(self):
         """Retencoes ativas no MikroTik, por IP (vazio se a retencao estiver desligada)."""
@@ -416,7 +454,8 @@ class Panel:
         # fontes no pool e roteadores nesta thread: em paralelo, e nenhuma tarefa do pool espera outra
         sources_future = self.pool.submit(self._sources)
         routers = self._query_routers()
-        f2b, bl, per_jail, blacklist, desired = sources_future.result()
+        f2b, bl, per_jail, blacklist, desired, replicated = sources_future.result()
+        ignored = {ip for _sid, ip in self.store.source_ignores()}
 
         # tudo que esta banido no fail2ban (inclusive o que o agente nao replica), por IP
         f2b_ips = {}
@@ -451,8 +490,10 @@ class Panel:
                     item["note"] = "coberto pela blacklist %s" % cover
                 elif self._skip_reason(entry):
                     item["note"] = "não replicado: %s" % self._skip_reason(entry)
-                elif a.f2b.jails and not set(jails) & a.f2b.jails:
-                    item["note"] = "não replicado: jail fora da lista do agente"
+                elif key in ignored:
+                    item["note"] = "desbanido no painel: ignorado até a fonte liberar"
+                elif not set(jails) & replicated:
+                    item["note"] = "não replicado: jail fora da lista"
             entries.append(item)
         index = {e["key"]: e for e in entries}
 
@@ -486,7 +527,35 @@ class Panel:
                 "whitelist": [str(n) for n in a.whitelist], "desired_count": len(desired),
                 "holds_count": len(holds), "router_hold": a.settings["router_hold"],
                 "routers": routers, "entries": entries, "agent_service": service_state("f2b-mikrotik"),
-                "meta": self.meta()}
+                "alerts": self.health_alerts(), "meta": self.meta()}
+
+    # -- saude: alertas de roteadores, fontes e fail2ban (gravados pelo agente) -------------
+    def health_alerts(self):
+        """Problemas atuais (bad) e instabilidade recente (warn), sem consultar os roteadores."""
+        self.refresh()
+        routers = {r["id"]: r for r in self.agent.routers}
+        sources = {"fonte:" + s["id"]: s for s in self.agent.sources}
+        alerts = []
+        for h in self.store.health():
+            if h["kind"] == "roteador" and not routers.get(h["key"], {}).get("enabled"):
+                continue  # roteador excluido ou desabilitado
+            if h["kind"] == "fonte" and not sources.get(h["key"], {}).get("enabled"):
+                continue
+            if h["fails"]:
+                alerts.append(dict(h, level="bad"))
+            elif h["fails_6h"]:
+                alerts.append(dict(h, level="warn"))
+        stale = f2b_store.parse_duration(self.agent.settings["source_stale"])
+        snaps = self.store.source_snapshots()
+        for key, src in sources.items():
+            snap = snaps.get(src["id"])
+            if src["enabled"] and stale and snap and time.time() - snap["fetched_at"] > stale:
+                alerts.append({"key": key, "kind": "fonte", "name": src["name"], "level": "bad", "stale": True,
+                               "last_ok": snap["fetched_at"], "fails": 0, "fails_6h": 0, "last_error": ""})
+        return sorted(alerts, key=lambda x: (x["level"] != "bad", x["kind"], x["name"]))
+
+    def health(self):
+        return {"alerts": self.health_alerts(), "agent_service": service_state("f2b-mikrotik")}
 
     def check(self, text):
         target = core.normalize_ip(text or "")
@@ -496,7 +565,7 @@ class Panel:
         self.refresh()
         sources_future = self.pool.submit(self._sources)
         routers = self._query_routers()
-        f2b, bl, per_jail, blacklist, desired = sources_future.result()
+        f2b, bl, per_jail, blacklist, desired, _replicated = sources_future.result()
 
         result = {"query": str(target), "is_network": core.is_network(target),
                   "whitelist": [], "fail2ban": {"ok": f2b["ok"], "error": f2b["error"], "matches": []},
@@ -566,35 +635,45 @@ class Panel:
             raise ApiError(400, "informe um IP valido")
         jail_filter = data.get("jail") or None
         f2b = self.agent.f2b
+        self.refresh()
         try:
-            per_jail = f2b.per_jail()
+            per_jail, local_error = f2b.per_jail(), None
         except core.Fail2banError as e:
-            raise ApiError(502, str(e))
-        matching = [(jail, raw) for jail, ips in sorted(per_jail.items()) if not jail_filter or jail == jail_filter
-                    for raw in ips if core.normalize_ip(raw) == target]
-        if matching:
+            per_jail, local_error = {}, e
+        local = [(jail, raw) for jail, ips in sorted(per_jail.items()) if not jail_filter or jail == jail_filter
+                 for raw in ips if core.normalize_ip(raw) == target]
+        # fontes externas: a chave SSH so le, entao o IP passa a ser ignorado ate a fonte parar de manda-lo
+        remote = [(item["jail"], item["source_id"]) for item in self.agent.remote_per_jail()
+                  if (not jail_filter or item["jail"] == jail_filter)
+                  and any(core.normalize_ip(raw) == target for raw in item["ips"])]
+        if local_error is not None and not remote:
+            raise ApiError(502, str(local_error))
+        if local or remote:
             # desbanir no painel libera de verdade: a liberacao do fail2ban nao gera retencao no MikroTik
             self.store.hold_skip(str(target))
         done = []
-        for jail, ips in sorted(per_jail.items()):
-            if jail_filter and jail != jail_filter:
-                continue
-            for raw in ips:
-                if core.normalize_ip(raw) == target:
-                    try:
-                        f2b.unban(raw, jail)
-                    except core.Fail2banError as e:
-                        self.store.audit(who, "fail2ban.unban_falhou", str(target), {"jail": jail, "erro": str(e)}, ip)
-                        raise ApiError(502, "falha ao desbanir de %s: %s" % (jail, e))
-                    done.append(jail)
+        for jail, raw in local:
+            try:
+                f2b.unban(raw, jail)
+            except core.Fail2banError as e:
+                self.store.audit(who, "fail2ban.unban_falhou", str(target), {"jail": jail, "erro": str(e)}, ip)
+                raise ApiError(502, "falha ao desbanir de %s: %s" % (jail, e))
+            done.append(jail)
+        for jail, sid in remote:
+            self.store.source_ignore(sid, str(target), who)
+            done.append(jail)
         if not done:
             raise ApiError(404, "%s nao esta banido %s" % (target, "na jail " + jail_filter if jail_filter
                                                               else "no fail2ban"))
-        self.store.audit(who, "fail2ban.unban", str(target), {"jails": done}, ip)
+        details = {"jails": done}
+        if remote:
+            details["ignorado_nas_fontes"] = sorted({j for j, _sid in remote})
+        self.store.audit(who, "fail2ban.unban", str(target), details, ip)
         self.store.hold_release(str(target), who, ip, "desbanido no painel")
         self.refresh(force=True)
         in_blacklist = any(relation(target, e) in ("igual", "dentro") for e, _ in self.agent._blacklist().values())
-        return {"ip": str(target), "jails": done, "in_blacklist": in_blacklist}
+        return {"ip": str(target), "jails": done, "remote": sorted({j for j, _sid in remote}),
+                "in_blacklist": in_blacklist}
 
     def release_hold(self, data, who, ip):
         try:
@@ -637,6 +716,136 @@ class Panel:
                                 expires_at=int(time.time()) + expires if expires else None)
         self.refresh(force=True)
         return {"entry": str(entry)}
+
+    def _blacklist_candidate(self, entry):
+        """Motivo para nao incluir na blacklist (ou None)."""
+        if entry is None:
+            return "invalido"
+        if core.is_network(entry) and entry.prefixlen < (8 if entry.version == 4 else 32):
+            return "rede grande demais"
+        return self._skip_reason(entry)
+
+    def repeat_offenders(self, min_blocks, days):
+        """IPs bloqueados pelo fail2ban (local ou fontes) pelo menos `min_blocks` vezes em `days` dias,
+        fora os que ja estao na blacklist ou nao seriam bloqueados."""
+        rows = self._events("SELECT ip, COUNT(*), MAX(ts), GROUP_CONCAT(DISTINCT jail) FROM events "
+                            "WHERE kind = 'ban' AND ts >= ? GROUP BY ip HAVING COUNT(*) >= ? "
+                            "ORDER BY 2 DESC, 3 DESC LIMIT 5000", (int(time.time()) - days * 86400, min_blocks))
+        self.refresh()
+        blacklist = [e for e, _ in self.agent._blacklist().values()]
+        items, skipped = [], collections.Counter()
+        for raw, n, last, jails in rows:
+            entry = core.normalize_ip(raw)
+            if entry is not None and any(relation(entry, b) in ("igual", "dentro") for b in blacklist):
+                skipped["já na blacklist"] += 1
+                continue
+            reason = self._blacklist_candidate(entry)
+            if reason:
+                skipped[reason] += 1
+                continue
+            items.append({"ip": str(entry), "blocks": n, "last": last, "country": self.country(entry),
+                          "jails": sorted({j for j in (jails or "").split(",") if j})})
+        return {"items": items, "skipped": dict(skipped), "min": min_blocks, "days": days}
+
+    def blacklist_bulk(self, data, who, ip):
+        entries = data.get("entries")
+        if not isinstance(entries, list) or not entries:
+            raise ApiError(400, "nenhum IP informado")
+        if len(entries) > 5000:
+            raise ApiError(400, "no maximo 5000 IPs por vez")
+        try:
+            expires = int(data.get("expires") or 0)
+        except (TypeError, ValueError):
+            expires = -1
+        if expires not in EXPIRY_CHOICES:
+            raise ApiError(400, "validade invalida")
+        valid, refused = [], []
+        for text in entries:
+            entry = core.normalize_ip(str(text))
+            (refused if self._blacklist_candidate(entry) else valid).append(str(entry) if entry else str(text))
+        with self.write_lock:
+            added = self.store.blacklist_add_many(valid, data.get("comment"), who, ip,
+                                                  expires_at=int(time.time()) + expires if expires else None,
+                                                  origin=str(data.get("origin") or "")[:40])
+        self.refresh(force=True)
+        return {"added": len(added), "existing": len(valid) - len(added), "refused": refused}
+
+    def sources_info(self):
+        self.refresh()
+        try:
+            public_key, key_error = self.agent.ssh.ensure_key(), None
+        except f2b_sources.SourceError as e:
+            public_key, key_error = None, str(e)
+        snaps = self.store.source_snapshots()
+        health = {h["key"]: h for h in self.store.health()}
+        stale = f2b_store.parse_duration(self.agent.settings["source_stale"])
+        out = []
+        for src in self.store.sources():
+            snap = snaps.get(src["id"])
+            jails = snap["jails"] if snap else {}
+            out.append(dict(src, fetched_at=snap["fetched_at"] if snap else None,
+                            stale=bool(snap and stale and time.time() - snap["fetched_at"] > stale),
+                            jail_counts={j: len(v) for j, v in sorted(jails.items())},
+                            ip_count=len({i for v in jails.values() for i in v}),
+                            health=health.get("fonte:" + src["id"]),
+                            host_keys=self.agent.ssh.host_fingerprints(src["host"], src["port"])))
+        return {"sources": out, "public_key": public_key, "key_error": key_error,
+                "authorized_keys": f2b_sources.authorized_keys_line(public_key) if public_key else None,
+                "authorized_keys_root": f2b_sources.authorized_keys_line(public_key, "root") if public_key else None,
+                "source_stale": self.agent.settings["source_stale"]}
+
+    def _skip_source_holds(self, sid):
+        """Fonte excluida ou desligada: os IPs dela saem dos roteadores sem retencao."""
+        snap = self.store.source_snapshots().get(sid)
+        for ip_ in {i for v in (snap["jails"].values() if snap else []) for i in v}:
+            self.store.hold_skip(ip_)
+
+    def create_source(self, data, who, ip):
+        with self.write_lock:
+            src = self.store.validate_source(data)
+            self.store.save_source(src, who, ip, created=True)
+        self.refresh(force=True)
+        return src
+
+    def update_source(self, sid, data, who, ip):
+        with self.write_lock:
+            cur = self.store.get_source(sid)
+            src = self.store.validate_source(data, cur)
+            if cur["enabled"] and not src["enabled"]:
+                self._skip_source_holds(sid)
+            self.store.save_source(src, who, ip)
+        self.refresh(force=True)
+        return src
+
+    def delete_source(self, sid, who, ip):
+        with self.write_lock:
+            self._skip_source_holds(sid)
+            self.store.delete_source(sid, who, ip)
+        self.refresh(force=True)
+        return {"ok": True}
+
+    def test_source(self, data):
+        current = self.store.get_source(data["id"]) if data.get("id") else None
+        src = self.store.validate_source(dict(data, name=data.get("name") or (current or {}).get("name") or "teste"),
+                                         current) if (current is None or len(data) > 1) else current
+        try:
+            per_jail = self.agent.ssh.fetch(src)
+        except f2b_sources.SourceError as e:
+            return {"ok": False, "error": str(e), "host_keys": self.agent.ssh.host_fingerprints(src["host"], src["port"])}
+        wanted = set(core.parse_list(src["jails"]))
+        return {"ok": True, "jails": {j: len(v) for j, v in sorted(per_jail.items())},
+                "replicated": sorted(j for j in per_jail if not wanted or j in wanted),
+                "total": len({i for v in per_jail.values() for i in v}),
+                "host_keys": self.agent.ssh.host_fingerprints(src["host"], src["port"])}
+
+    def forget_source_host(self, sid, who, ip):
+        src = self.store.get_source(sid)
+        try:
+            self.agent.ssh.forget_host(src["host"], src["port"])
+        except f2b_sources.SourceError as e:
+            raise ApiError(500, str(e))
+        self.store.audit(who, "fonte.chave_esquecida", src["name"], {"host": src["host"], "porta": src["port"]}, ip)
+        return {"ok": True}
 
     def blacklist_remove(self, data, who, ip):
         entry = core.normalize_ip(str(data.get("entry", "")).strip())
@@ -1001,7 +1210,50 @@ class Handler(BaseHTTPRequestHandler):
             hours = int(q.get("hours", ["24"])[0])
         except ValueError:
             hours = 24
-        return self._json(200, self.panel.stats(max(1, min(hours, 24 * 31))))
+        country = (q.get("country", [""])[0] or "").strip().upper()[:2] or None
+        jail = (q.get("jail", [""])[0] or "").strip()[:80] or None
+        return self._json(200, self.panel.stats(max(1, min(hours, MAX_STATS_HOURS)), country, jail))
+
+    def h_health(self, _u, _q):
+        return self._json(200, self.panel.health())
+
+    def h_exported(self, user, _q):
+        data = self._body()
+        self.panel.store.audit(user["username"], "bloqueios.exportados", "%s registro(s)" % int(data.get("count") or 0),
+                               {"formato": str(data.get("format", ""))[:10],
+                                "filtro": str(data.get("filter", ""))[:200]}, self.ip)
+        return self._json(200, {"ok": True})
+
+    def h_repeat(self, _u, q):
+        try:
+            min_blocks = max(2, min(int(q.get("min", ["5"])[0]), 1000))
+            days = max(1, min(int(q.get("days", ["30"])[0]), 366))
+        except ValueError:
+            raise ApiError(400, "parametros invalidos")
+        return self._json(200, self.panel.repeat_offenders(min_blocks, days))
+
+    def h_bl_bulk(self, user, _q):
+        return self._json(200, _err(self.panel.blacklist_bulk, self._body(), user["username"], self.ip))
+
+    def h_sources(self, _u, _q):
+        return self._json(200, self.panel.sources_info())
+
+    def h_source_add(self, user, _q):
+        return self._json(201, _err(self.panel.create_source, self._body(), user["username"], self.ip))
+
+    def h_source_test(self, _u, _q):
+        return self._json(200, _err(self.panel.test_source, self._body()))
+
+    def h_source_put(self, user, _q, sid):
+        return self._json(200, _err(self.panel.update_source, sid, self._body(), user["username"], self.ip))
+
+    def h_source_del(self, user, _q, sid):
+        self._body()
+        return self._json(200, _err(self.panel.delete_source, sid, user["username"], self.ip))
+
+    def h_source_forget(self, user, _q, sid):
+        self._body()
+        return self._json(200, _err(self.panel.forget_source_host, sid, user["username"], self.ip))
 
     def h_log(self, _u, q):
         try:
@@ -1126,6 +1378,16 @@ ROUTES = [
     ("GET", r"/api/check", "leitura", Handler.h_check),
     ("GET", r"/api/stats", "leitura", Handler.h_stats),
     ("GET", r"/api/log", "leitura", Handler.h_log),
+    ("GET", r"/api/health", "leitura", Handler.h_health),
+    ("POST", r"/api/entries/exported", "leitura", Handler.h_exported),
+    ("GET", r"/api/repeat-offenders", "operador", Handler.h_repeat),
+    ("POST", r"/api/blacklist/bulk", "operador", Handler.h_bl_bulk),
+    ("GET", r"/api/sources", "admin", Handler.h_sources),
+    ("POST", r"/api/sources", "admin", Handler.h_source_add),
+    ("POST", r"/api/sources/test", "admin", Handler.h_source_test),
+    ("PUT", r"/api/sources/([0-9a-f]+)", "admin", Handler.h_source_put),
+    ("DELETE", r"/api/sources/([0-9a-f]+)", "admin", Handler.h_source_del),
+    ("POST", r"/api/sources/([0-9a-f]+)/forget-host", "admin", Handler.h_source_forget),
     ("POST", r"/api/unban", "operador", Handler.h_unban),
     ("POST", r"/api/release", "operador", Handler.h_release),
     ("POST", r"/api/blacklist", "operador", Handler.h_bl_add),

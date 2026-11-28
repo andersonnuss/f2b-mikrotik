@@ -16,7 +16,15 @@
     <div id="agent-status" class="pill">agente: …</div>
     <div class="top-actions">
       <span class="muted small" id="updated"></span>
-      <label class="check-inline"><input type="checkbox" id="auto"> atualizar a cada 30 s</label>
+      <label class="check-inline small" title="vale para a aba aberta; cada aba lembra a sua escolha">atualizar
+        <select id="auto">
+          <option value="0">não</option>
+          <option value="5">a cada 5 s</option>
+          <option value="15">a cada 15 s</option>
+          <option value="30">a cada 30 s</option>
+          <option value="60">a cada 1 min</option>
+          <option value="300">a cada 5 min</option>
+        </select></label>
       <button id="refresh" class="btn">Atualizar</button>
       <div class="user-menu">
         <span id="user-name" class="small"></span>
@@ -43,6 +51,7 @@
       <button type="button" role="tab" data-tab="overview" class="active">Visão geral</button>
       <button type="button" role="tab" data-tab="stats">Estatísticas</button>
       <button type="button" role="tab" data-tab="routers" data-role="admin">Roteadores <span class="count" id="count-routers"></span></button>
+      <button type="button" role="tab" data-tab="sources" data-role="admin">Fontes <span class="count" id="count-sources"></span></button>
       <button type="button" role="tab" data-tab="settings" data-role="admin">Configurações</button>
       <button type="button" role="tab" data-tab="users" data-role="admin">Usuários</button>
       <button type="button" role="tab" data-tab="audit" data-role="admin">Auditoria</button>
@@ -51,6 +60,7 @@
 
     <section id="tab-overview" class="tab active">
       <div id="overview-error"></div>
+      <div id="health-alerts"></div>
       <div class="stats" id="stats"></div>
       <h2>Roteadores</h2>
       <div class="router-cards" id="router-cards"></div>
@@ -60,7 +70,8 @@
         <input id="entries-filter" class="mono" placeholder="filtrar IP, rede, jail ou provedor" spellcheck="false">
         <select id="entries-source">
           <option value="">todas as origens</option>
-          <option value="fail2ban">fail2ban</option>
+          <option value="fail2ban">fail2ban (todas as fontes)</option>
+          <option value="local">fail2ban deste servidor</option>
           <option value="blacklist">blacklist</option>
           <option value="router">só no roteador (manual)</option>
           <option value="hold">retido no MikroTik</option>
@@ -74,7 +85,11 @@
         </select>
         <label class="check-inline"><input type="checkbox" id="entries-diff"> só divergências</label>
         <span class="muted small" id="entries-info"></span>
+        <span class="spacer"></span>
+        <button class="btn small" type="button" id="entries-csv" title="exporta o que está filtrado">Exportar CSV</button>
+        <button class="btn small" type="button" id="entries-json" title="exporta o que está filtrado">JSON</button>
       </div>
+      <div class="chips chip-filters" id="entries-chips"></div>
       <div class="table-wrap"><table class="table" id="entries-table"></table></div>
       <p class="muted small legend">
         <span class="st st-ok">bloqueado</span> pelo agente ·
@@ -101,6 +116,8 @@
             </select>
             <button class="btn primary" type="submit">Incluir</button>
           </form>
+          <p class="mt" data-role="operador"><button class="btn small" type="button" id="repeat-open">Importar reincidentes…</button>
+            <span class="muted small">IPs que o fail2ban bloqueou muitas vezes</span></p>
           <div id="bl-box"></div>
         </div>
         <div class="card">
@@ -115,7 +132,12 @@
         <div class="segmented" role="group" aria-label="período">
           <button type="button" data-hours="24" class="active">Últimas 24 h</button>
           <button type="button" data-hours="168">7 dias</button>
+          <button type="button" data-hours="720">30 dias</button>
+          <button type="button" data-hours="2160">90 dias</button>
+          <button type="button" data-hours="8760">1 ano</button>
         </div>
+        <select id="stats-country" title="filtra só o gráfico"><option value="">todos os países</option></select>
+        <select id="stats-jail" title="filtra só o gráfico"><option value="">todas as jails</option></select>
         <span class="muted small" id="stats-meta"></span>
       </div>
       <div id="stats-error"></div>
@@ -153,6 +175,28 @@
       <div class="table-wrap"><table class="table" id="routers-table"></table></div>
     </section>
 
+    <section id="tab-sources" class="tab">
+      <div class="toolbar">
+        <button class="btn primary" id="source-add" type="button">+ Cadastrar fonte</button>
+        <span class="muted small">Outros servidores com fail2ban. O agente lê por SSH os IPs banidos neles e bloqueia nos MikroTiks. Nada é instalado no servidor remoto.</span>
+      </div>
+      <div id="sources-error"></div>
+      <div class="table-wrap"><table class="table" id="sources-table"></table></div>
+      <div class="card mt">
+        <h2>Como liberar o acesso no servidor remoto</h2>
+        <ol class="small steps">
+          <li>Crie um usuário só para isto (ex.: <span class="mono">sudo adduser --disabled-password f2b</span>).</li>
+          <li>Permita que ele rode só a listagem do fail2ban como root, num arquivo <span class="mono">/etc/sudoers.d/f2b</span>:
+            <pre class="code">f2b ALL=(root) NOPASSWD: /usr/bin/fail2ban-client banned</pre></li>
+          <li>Em <span class="mono">~f2b/.ssh/authorized_keys</span>, cole a linha abaixo. Ela prende a chave a esse único comando:
+            <pre class="code" id="source-authkeys">…</pre>
+            <span class="muted">Usando o root, sem sudo:</span><pre class="code" id="source-authkeys-root">…</pre></li>
+          <li>Opcional: acrescente <span class="mono">from="IP-DESTE-SERVIDOR",</span> no início da linha para aceitar a chave só daqui.</li>
+        </ol>
+        <p class="muted small">Requer fail2ban 0.11.2 ou mais novo no servidor remoto. Se uma fonte não responder, vale a última lista dela por <strong id="source-stale">24h</strong> (Configurações → Fontes externas).</p>
+      </div>
+    </section>
+
     <section id="tab-settings" class="tab">
       <div id="settings-error"></div>
       <div class="grid-2">
@@ -172,6 +216,10 @@
             <label>Manter bloqueado por mais<input name="router_hold" class="mono" placeholder="vazio = desligado (ex.: 7d, 12h, 2w)"></label>
             <label>Retenção máxima (reincidentes)<input name="router_hold_max" class="mono" placeholder="ex.: 90d"></label>
             <label class="check-inline span-2"><input type="checkbox" name="router_hold_increment"> dobrar a retenção a cada reincidência (nova liberação em até 30 dias)</label>
+          </div>
+          <h2 class="mt">Fontes externas</h2>
+          <div class="form-grid">
+            <label class="span-2">Fonte sem resposta: os IPs dela deixam de valer depois de<input name="source_stale" class="mono" placeholder="vazio = nunca (ex.: 24h, 3d)"></label>
           </div>
           <h2 class="mt">Histórico e auditoria</h2>
           <div class="form-grid">
@@ -228,6 +276,8 @@
           <option value="senha">senhas</option>
           <option value="config">configurações</option>
           <option value="roteador">roteadores</option>
+          <option value="fonte">fontes externas</option>
+          <option value="bloqueios">exportações de bloqueios</option>
           <option value="blacklist">blacklist</option>
           <option value="whitelist">whitelist</option>
           <option value="fail2ban">desbanimentos</option>
@@ -294,6 +344,54 @@
         <span class="spacer"></span>
         <button type="button" class="btn" id="delete-cancel">Cancelar</button>
         <button type="button" class="btn danger" id="delete-confirm">Excluir</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="source-dialog">
+    <form id="source-form" method="dialog" autocomplete="off">
+      <h2 id="source-dialog-title">Cadastrar fonte</h2>
+      <div class="form-grid">
+        <label>Nome<input name="name" required maxlength="30" pattern="[A-Za-z0-9_.\-]{1,30}" placeholder="ex.: web01" class="mono"></label>
+        <label>Servidor<input name="host" required placeholder="IP ou nome" class="mono"></label>
+        <label>Usuário SSH<input name="username" required placeholder="f2b" class="mono"></label>
+        <label>Porta SSH<input name="port" type="number" min="1" max="65535" placeholder="22"></label>
+        <label class="span-2">Jails a considerar<input name="jails" placeholder="vazio = todas (ex.: sshd, postfix)"></label>
+        <label>Ler a cada (s)<input name="interval" type="number" min="60" max="3600" placeholder="300"></label>
+        <label class="check-inline"><input type="checkbox" name="enabled" checked> ativa</label>
+      </div>
+      <div id="source-test-result"></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="source-test">Testar conexão</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="source-cancel">Cancelar</button>
+        <button type="submit" class="btn primary" id="source-save">Salvar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="repeat-dialog" class="wide">
+    <form id="repeat-form" method="dialog" autocomplete="off">
+      <h2>Importar reincidentes para a blacklist</h2>
+      <div class="toolbar">
+        <label class="check-inline small">bloqueados pelo menos <input name="min" type="number" min="2" max="1000" value="5" class="num-input"> vezes</label>
+        <label class="check-inline small">nos últimos <input name="days" type="number" min="1" max="366" value="30" class="num-input"> dias</label>
+        <button type="button" class="btn small" id="repeat-preview">Ver prévia</button>
+      </div>
+      <div id="repeat-result" class="repeat-result"></div>
+      <div class="form-grid mt">
+        <label>Validade na blacklist<select name="expires">
+          <option value="7776000">90 dias</option>
+          <option value="2592000">30 dias</option>
+          <option value="604800">7 dias</option>
+          <option value="0">permanente</option>
+        </select></label>
+        <label>Motivo<input name="comment" maxlength="100"></label>
+      </div>
+      <div class="dialog-actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="repeat-cancel">Cancelar</button>
+        <button type="submit" class="btn primary" id="repeat-save" disabled>Incluir na blacklist</button>
       </div>
     </form>
   </dialog>

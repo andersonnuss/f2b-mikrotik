@@ -14,9 +14,10 @@ Funcionamento
   * Se o fail2ban nao responder, nada e removido do roteador (fail-safe).
   * Blacklist: arquivo texto com um IP ou rede por linha, bloqueados independentemente do
     fail2ban. O arquivo e relido sozinho quando alterado; apagar a linha libera no roteador.
-  * Varios roteadores: o principal vem do config.ini e os demais do routers.json (editado
-    pela interface web, f2b_web.py). Todos recebem os mesmos bloqueios; a falha de um nao
-    atrapalha os outros.
+  * Varios roteadores, cadastrados no painel (f2b_web.py). Todos recebem os mesmos bloqueios;
+    a falha de um nao atrapalha os outros.
+  * Fontes externas: outros servidores com fail2ban, lidos por SSH (f2b_sources.py). Se uma
+    fonte nao responder, vale a ultima lista boa dela.
 
 Fala com o roteador pela API do RouterOS (porta 8728, ou 8729 com SSL), implementada
 aqui mesmo: nenhuma dependencia externa, apenas Python 3.6+.
@@ -51,9 +52,10 @@ import sys
 import threading
 import time
 
+import f2b_sources
 import f2b_store
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 log = logging.getLogger("f2b-mikrotik")
 
@@ -559,6 +561,11 @@ class Agent:
         self._config_sig = None
         self._hold_prev = None
         self._unban_seen = set()
+        self.ssh = f2b_sources.SshSources(ag.get("ssh_client"), ag.get("ssh_keygen"), ag.get("ssh_dir").strip())
+        self.sources = []
+        self._sources_sig = None
+        self._source_next = {}  # proxima leitura de cada fonte (relogio monotonico)
+        self._sources_changed = threading.Event()
         self.reload(force=True)
 
     # -- configuracao do banco ------------------------------------------------------
@@ -573,7 +580,10 @@ class Agent:
         whitelist = [r["entry"] for r in self.store.whitelist()]
         blacklist = [(r["entry"], r["expires_at"]) for r in self.store.blacklist()]
         holds = [(r["ip"], r["release_at"]) for r in self.store.holds_active()]  # liberacao manual no painel
-        sig = json.dumps([settings, routers, whitelist, blacklist, holds], sort_keys=True, default=str)
+        sources = self.store.sources()
+        ignores = sorted(self.store.source_ignores())  # desbanido no painel
+        sig = json.dumps([settings, routers, whitelist, blacklist, holds, sources, ignores], sort_keys=True,
+                         default=str)
         if sig == self._config_sig:
             return False
         first = self._config_sig is None
@@ -587,6 +597,11 @@ class Agent:
         self.events_retention = int(settings["events_retention_days"])
         self.f2b = Fail2ban(self.f2b_client, parse_list(settings["jails"]))
         self.routers = routers
+        sources_sig = json.dumps(sources, sort_keys=True, default=str)
+        if sources_sig != self._sources_sig:  # fonte nova ou alterada: le de novo ja
+            self._sources_sig = sources_sig
+            self._source_next = {}
+        self.sources = sources
         self.whitelist = []
         for entry in whitelist:
             try:
@@ -601,6 +616,15 @@ class Agent:
 
     def audit(self, action, target="", details=None):
         self.store.audit("agente", action, target, details)
+
+    def _health(self, key, kind, name, error=None):
+        """Saude de roteador/fonte para o painel (alertas). Nunca derruba o agente."""
+        if self.dry_run:
+            return
+        try:
+            self.store.health_report(key, kind, name, error)
+        except sqlite3.Error as e:
+            log.debug("falha ao gravar a saude de %s: %s", key, e)
 
     # -- historico de eventos -------------------------------------------------------
     def open_events(self, import_history=False):
@@ -729,20 +753,119 @@ class Agent:
     def _desired(self):
         """O que deve estar bloqueado nos roteadores: ({chave: (ip_ou_rede, origens)}, fail2ban_ok).
 
-        Se o fail2ban estiver fora do ar, aplica so a blacklist e as retencoes e sinaliza para nada
-        ser removido."""
+        Se o fail2ban local estiver fora do ar, aplica so as fontes externas, a blacklist e as
+        retencoes e sinaliza para nada ser removido."""
         blacklist = self._blacklist()
+        remote = self._from_sources()
         try:
             banned = self._from_fail2ban()
         except Fail2banError as e:
+            self._health("fail2ban", "fail2ban", "fail2ban local", str(e))
             holds = self._holds()
-            if not blacklist and not holds:
+            if not blacklist and not holds and not remote:
                 raise
-            self._report_error("fontes", "fail2ban indisponivel; aplicando apenas blacklist e retencoes, "
-                                         "nada sera removido: %s" % e)
-            return self._merge({}, blacklist, holds), False
+            self._report_error("fontes", "fail2ban indisponivel; aplicando apenas fontes externas, blacklist e "
+                                         "retencoes, nada sera removido: %s" % e)
+            return self._merge(remote, blacklist, holds), False
+        self._health("fail2ban", "fail2ban", "fail2ban local")
+        for key, (ip, jails) in remote.items():
+            if key in banned:
+                banned[key][1].update(jails)
+            else:
+                banned[key] = (ip, set(jails))
         self._detect_unbans(banned)  # antes de ler as retencoes: um IP recem-liberado nao sai do roteador
         return self._merge(banned, blacklist, self._holds()), True
+
+    def _live_snapshots(self):
+        """Ultima lista boa de cada fonte ativa, sem as que passaram do prazo sem responder."""
+        stale = f2b_store.parse_duration(self.settings.get("source_stale"))
+        snaps = self.store.source_snapshots()
+        now = time.time()
+        out = []
+        for src in self.sources:
+            snap = snaps.get(src["id"])
+            if src["enabled"] and snap is not None and not (stale and now - snap["fetched_at"] > stale):
+                out.append((src, snap))
+        return out
+
+    def remote_per_jail(self):
+        """Para o painel: [{"jail": "sshd@web01", "source", "source_id", "ips", "replicated"}]."""
+        out = []
+        for src, snap in self._live_snapshots():
+            wanted = set(parse_list(src["jails"]))
+            for jail, ips in sorted(snap["jails"].items()):
+                out.append({"jail": "%s@%s" % (jail, src["name"]), "source": src["name"], "source_id": src["id"],
+                            "ips": ips, "replicated": not wanted or jail in wanted})
+        return out
+
+    def _from_sources(self):
+        """IPs banidos nas fontes externas: {ip_str: (ip, {"jail@fonte"})}."""
+        ignores = self.store.source_ignores()
+        desired = {}
+        for item in self.remote_per_jail():
+            if not item["replicated"]:
+                continue
+            for raw in item["ips"]:
+                ip = normalize_ip(raw)
+                if ip is None or is_network(ip):
+                    self._log_ignored(raw, "endereco invalido na fonte %s" % item["source"])
+                elif (item["source_id"], str(ip)) in ignores:
+                    continue  # desbanido no painel: vale de novo quando a fonte parar de manda-lo
+                elif self._whitelisted(ip):
+                    self._log_ignored(raw, "esta na whitelist")
+                elif ip.version not in self.families:
+                    self._log_ignored(raw, "IPv6 desabilitado na configuracao")
+                else:
+                    desired.setdefault(str(ip), (ip, set()))[1].add(item["jail"])
+        return desired
+
+    def poll_source(self, src, save=True):
+        """Le uma fonte externa. Retorna {jail: [ips]} ou None se falhou."""
+        key = "fonte:" + src["id"]
+        try:
+            per_jail = self.ssh.fetch(src)
+        except f2b_sources.SourceError as e:
+            self._health(key, "fonte", src["name"], str(e))
+            self._report_error(key, "falha ao ler a fonte [%s] %s: %s" % (src["name"], src["host"], e))
+            return None
+        if not save:
+            return per_jail
+        try:
+            old = self.store.source_snapshots().get(src["id"])
+            self.store.save_source_snapshot(src["id"], per_jail)
+        except sqlite3.Error as e:
+            self._report_error("banco", "falha ao gravar a lista da fonte %s: %s" % (src["name"], e))
+            return None
+        self._health(key, "fonte", src["name"])
+        self._clear_error(key, "fonte [%s] respondendo novamente" % src["name"])
+
+        def by_ip(jails):
+            out = {}
+            for jail, ips in (jails or {}).items():
+                for raw in ips:
+                    ip = normalize_ip(raw)
+                    out.setdefault(str(ip) if ip is not None else raw, set()).add("%s@%s" % (jail, src["name"]))
+            return out
+        if old is not None:  # historico: bloqueios e desbloqueios desta fonte
+            self._record_diff(by_ip(old["jails"]), by_ip(per_jail), "ban", "unban", src["name"])
+        if old is None or old["jails"] != per_jail:
+            log.info("fonte [%s]: %d IP(s) banido(s) em %d jail(s)", src["name"],
+                     sum(len(v) for v in per_jail.values()), len(per_jail))
+            self._sources_changed.set()
+        return per_jail
+
+    def _poll_sources(self):
+        """Thread: le cada fonte externa no intervalo dela (o SSH nao trava a sincronizacao)."""
+        while not self._stop:
+            for src in list(self.sources):
+                if not src["enabled"] or time.monotonic() < self._source_next.get(src["id"], 0):
+                    continue
+                self._source_next[src["id"]] = time.monotonic() + src["interval"]
+                try:
+                    self.poll_source(src)
+                except Exception:
+                    log.exception("erro inesperado ao ler a fonte %s", src["name"])
+            time.sleep(2)
 
     def _from_fail2ban(self, per_jail=None):
         """IPs banidos no fail2ban: {ip_str: (ip, jails)}."""
@@ -810,9 +933,11 @@ class Agent:
             try:
                 errors = self._sync_router(router, desired, f2b_ok, reason)
                 self._clear_error(router["id"], "comunicacao com o MikroTik [%s] restabelecida" % router["name"])
+                self._health(router["id"], "roteador", router["name"])
                 ok = ok and errors == 0
             except (RouterOSError, OSError) as e:
                 ok = False
+                self._health(router["id"], "roteador", router["name"], str(e) or e.__class__.__name__)
                 self._report_error(router["id"], "falha ao comunicar com o MikroTik [%s] %s:%s: %s"
                                    % (router["name"], router["host"], router["port"], e))
         return ok
@@ -862,7 +987,7 @@ class Agent:
                     self.audit("agente.erro", key, {"roteador": name, "operacao": "liberar", "erro": str(e)})
 
         level = logging.INFO if (to_add or to_remove or errors) else logging.DEBUG
-        log.log(level, "sincronizacao %s [%s]: %d a bloquear (fail2ban + blacklist), %d no roteador | "
+        log.log(level, "sincronizacao %s [%s]: %d a bloquear (fail2ban, fontes e blacklist), %d no roteador | "
                        "+%d -%d, %d erro(s)", reason, name, len(desired), len(managed) + added - removed,
                 added, removed, errors)
         return errors
@@ -898,11 +1023,25 @@ class Agent:
         if not self.routers:
             print("  nenhum roteador cadastrado: cadastre os MikroTiks no painel (aba Roteadores)")
             ok = False
+        for src in self.sources:
+            print("fonte [%s] %s@%s:%s ..." % (src["name"], src["username"], src["host"], src["port"]), end=" ",
+                  flush=True)
+            if not src["enabled"]:
+                print("desabilitada")
+                continue
+            try:
+                per_jail = self.ssh.fetch(src)
+                print("OK - %d IP(s) em %d jail(s)" % (sum(len(v) for v in per_jail.values()), len(per_jail)))
+            except f2b_sources.SourceError as e:
+                print("FALHOU: %s" % e)
+                ok = False
         print("fail2ban ...", end=" ", flush=True)
         try:
             banned = self._from_fail2ban()
             print("OK - %d IP(s) banido(s) a replicar" % len(banned))
             if ok:
+                for key, (ip, jails) in self._from_sources().items():
+                    banned.setdefault(key, (ip, set()))[1].update(jails)
                 desired = self._merge(banned, blacklist, self._holds())
         except Fail2banError as e:
             print("FALHOU: %s" % e)
@@ -964,6 +1103,7 @@ class Agent:
         # o log passa a ser acompanhado antes da importacao do historico: nada escrito durante ela se perde
         watcher = LogWatcher(self.f2b_log) if self.f2b_log else None
         self.open_events(import_history=True)
+        threading.Thread(target=self._poll_sources, daemon=True, name="fontes").start()
         self.audit("agente.iniciado", __version__, {"roteadores": self.describe_routers()})
         bl_snapshot = self._blacklist_snapshot()
         f2b_snapshot = None  # so usado sem log do fail2ban: eventos deduzidos entre sincronizacoes
@@ -1015,6 +1155,9 @@ class Agent:
                     self._clear_error("banco", "banco de configuracao acessivel novamente")
             except sqlite3.Error as e:
                 self._report_error("banco", "falha ao ler a configuracao em %s: %s" % (self.store.path, e))
+            if self._sources_changed.is_set():  # uma fonte externa mandou uma lista diferente
+                self._sources_changed.clear()
+                changed = True
             if changed:
                 last_event = now
                 if pending_since is None:
@@ -1053,7 +1196,8 @@ DEFAULTS = {
               "logfile": "/var/log/f2b-mikrotik.log", "log_level": "INFO",
               "log_max_bytes": "10485760", "log_backups": "5", "lockfile": "/run/f2b-mikrotik.lock",
               "routers_file": "/etc/f2b-mikrotik/routers.json", "config_db": "/var/lib/f2b-mikrotik/config.db",
-              "events_db": "/var/lib/f2b-mikrotik/events.db", "events_retention_days": "365"},
+              "events_db": "/var/lib/f2b-mikrotik/events.db", "events_retention_days": "365",
+              "ssh_client": "/usr/bin/ssh", "ssh_keygen": "/usr/bin/ssh-keygen", "ssh_dir": "/var/lib/f2b-mikrotik/ssh"},
     "web": {"bind": "0.0.0.0", "port": "8088", "username": "admin", "password": "",
             "tls_cert": "", "tls_key": "", "geoip": "yes", "geo_file": "/var/lib/f2b-mikrotik/geo.tsv.gz",
             "geo_provider": "rir", "ipinfo_token": "", "geo_cache_days": "180","ipinfo_url": "",
@@ -1150,6 +1294,10 @@ def main():
     if args.flush:
         agent.flush()
     elif args.once:
+        agent.open_events()
+        for src in agent.sources:  # sem a thread das fontes: le cada uma agora
+            if src["enabled"]:
+                agent.poll_source(src)
         sys.exit(0 if agent.safe_sync("cron") else 1)
     else:
         log.info("f2b-mikrotik %s iniciado: lista=%s jails=%s%s", __version__, agent.list_name,

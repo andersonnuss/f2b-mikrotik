@@ -58,6 +58,10 @@ const relText = (m) => (m.relation === "igual" ? esc(m.entry) : `${REL_TEXT[m.re
 
 let overview = null;
 let routersCache = [];
+let healthAlerts = [];
+let agentService = null;
+let chipFilter = null;  // filtro rapido: {type: "country" | "provider", value}
+let lastRows = [];      // linhas filtradas da tabela (exportacao)
 
 // usuario logado e papeis: a tela esconde o que o papel nao permite (o servidor tambem bloqueia)
 let me = null;
@@ -104,11 +108,15 @@ const kindBadge = (k) => `<span class="st ${KIND_CLASS[k] || ""}">${esc(KIND_LAB
 // ---------------------------------------------------------------------------
 // abas
 // ---------------------------------------------------------------------------
+let currentTab = "overview";
 function showTab(name) {
+  currentTab = name;
   $$(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   $$(".tab").forEach((t) => t.classList.toggle("active", t.id === `tab-${name}`));
+  applyAuto();
   if (name === "log") loadLog();
   if (name === "stats") loadStats();
+  if (name === "sources") loadSources();
   if (name === "settings") loadSettings();
   if (name === "users") loadUsers();
   if (name === "audit") loadAudit();
@@ -150,12 +158,14 @@ function renderOverview() {
   const enabled = o.routers.filter((r) => r.enabled).length;
   const banned = new Set();
   o.fail2ban.jails.forEach((j) => j.ips.forEach((ip) => banned.add(ip)));
+  const remoteSources = [...new Set(o.fail2ban.jails.filter((j) => j.source).map((j) => j.source))].sort();
   // o que esta de fato na address-list (ativo) de pelo menos um roteador online, sem repetir
   const onRouter = o.entries.filter((e) => Object.values(e.routers)
     .some((s) => s === "agente" || s === "a remover" || s === "manual")).length;
   $("#stats").innerHTML = [
     [online ? onRouter : "—", "bloqueados no MikroTik"],
-    [o.fail2ban.ok ? banned.size : "erro", "IPs banidos no fail2ban"],
+    [o.fail2ban.ok || remoteSources.length ? banned.size : "erro",
+      remoteSources.length ? `IPs banidos no fail2ban (este servidor + ${remoteSources.length} fonte(s))` : "IPs banidos no fail2ban"],
     [o.blacklist.ok ? o.blacklist.entries.length : "erro", "entradas na blacklist"],
     [`${online}/${enabled}`, "roteadores online"],
     ...(o.router_hold ? [[o.holds_count, `retidos no MikroTik (+${o.router_hold} após o fail2ban)`]] : []),
@@ -203,7 +213,103 @@ function renderOverview() {
         </div>`).join("")}</div>` : '<p class="muted small">vazia</p>');
   $("#wl-box").innerHTML = o.whitelist.length
     ? `<div class="chips">${o.whitelist.map(chip).join("")}</div>` : '<span class="muted">vazia</span>';
+
+  // filtro de origem: uma opcao por fonte externa
+  const sel = $("#entries-source");
+  const current = sel.value;
+  sel.querySelectorAll("option[data-src]").forEach((x) => x.remove());
+  remoteSources.forEach((n) => {
+    const opt = document.createElement("option");
+    opt.value = `src:${n}`;
+    opt.dataset.src = "1";
+    opt.textContent = `fonte: ${n}`;
+    sel.appendChild(opt);
+  });
+  sel.value = current;
+  if (sel.value !== current) sel.value = "";
+  agentService = o.agent_service;
+  renderAlerts(o.alerts);
+  renderChips();
 }
+
+// ---------------------------------------------------------------------------
+// saude: alertas de roteadores, fontes e fail2ban, e o titulo da aba do navegador
+// ---------------------------------------------------------------------------
+function alertText(a) {
+  const what = a.kind === "roteador" ? `MikroTik ${a.name}` : (a.kind === "fonte" ? `Fonte ${a.name}` : "fail2ban deste servidor");
+  if (a.stale) return [`${what}: lista expirada`, `sem resposta desde ${fmtTs(a.last_ok)}; os IPs dela deixaram de valer`];
+  if (a.level === "bad") {
+    return [`${what} com falha`, `${a.fails} tentativa(s) seguida(s) sem sucesso${a.last_ok ? ` · último sucesso ${fmtTs(a.last_ok)}` : ""}`];
+  }
+  return [`${what} instável`, `${a.fails_6h} falha(s) nas últimas 6 h · última ${fmtTs(a.last_fail)}`];
+}
+
+function renderAlerts(alerts) {
+  healthAlerts = alerts || [];
+  $("#health-alerts").innerHTML = healthAlerts.map((a) => {
+    const [title, detail] = alertText(a);
+    return `<div class="alert ${a.level === "warn" ? "warn" : ""} health-alert"><strong>${esc(title)}</strong>
+      <span>${esc(detail)}</span>${a.last_error && !a.stale ? `<span class="err">${esc(a.last_error)}</span>` : ""}</div>`;
+  }).join("");
+  updateTitle();
+}
+
+// alerta mesmo com a aba em segundo plano: roteador fora, falha atual ou agente parado
+function updateTitle() {
+  const offline = !!overview && overview.routers.some((r) => r.enabled && r.status === "offline");
+  const agentDown = agentService && !["active", "desconhecido"].includes(agentService);
+  const bad = offline || agentDown || healthAlerts.some((a) => a.level === "bad");
+  document.title = bad ? "⚠️ f2b-mikrotik" : (healthAlerts.length ? "• f2b-mikrotik" : "f2b-mikrotik");
+}
+
+async function loadHealth() {
+  try {
+    const h = await api("/api/health");
+    agentService = h.agent_service;
+    $("#agent-status").className = `pill ${agentService === "active" ? "ok" : (agentService === "desconhecido" ? "" : "bad")}`;
+    $("#agent-status").textContent = `agente: ${agentService === "active" ? "rodando" : agentService}`;
+    renderAlerts(h.alerts);
+  } catch (_) { /* tenta de novo no proximo ciclo */ }
+}
+
+// ---------------------------------------------------------------------------
+// chips de filtro rapido: paises e provedores mais frequentes na tabela
+// ---------------------------------------------------------------------------
+function renderChips() {
+  const count = (fn) => {
+    const m = new Map();
+    overview.entries.forEach((e) => { const k = fn(e); if (k) m.set(k, (m.get(k) || 0) + 1); });
+    return [...m.entries()].sort((a, b) => b[1] - a[1]);
+  };
+  const pick = (list, type, n) => {
+    const top = list.slice(0, n);
+    // o filtro ativo continua visivel mesmo fora do top
+    if (chipFilter && chipFilter.type === type && !top.some(([k]) => k === chipFilter.value)) {
+      top.push(list.find(([k]) => k === chipFilter.value) || [chipFilter.value, 0]);
+    }
+    return top;
+  };
+  const countries = pick(count((e) => e.country || "??"), "country", 8);
+  const providers = pick(count((e) => e.as_name), "provider", 6);
+  const btn = (type, value, label, n) => {
+    const on = chipFilter && chipFilter.type === type && chipFilter.value === value;
+    return `<button type="button" class="chip ${on ? "active" : ""}" data-chip-type="${type}" data-chip-value="${esc(value)}"
+      title="${on ? "clique para tirar o filtro" : "filtrar a tabela"}">${label}: ${n}</button>`;
+  };
+  $("#entries-chips").innerHTML = (countries.length ? '<span class="chip-label">países</span>'
+      + countries.map(([cc, n]) => btn("country", cc, cc === "??" ? "desconhecido" : `${flag(cc)} ${esc(countryName(cc))}`, n)).join("") : "")
+    + (providers.length ? '<span class="chip-label">provedores</span>'
+      + providers.map(([pv, n]) => btn("provider", pv, esc(pv), n)).join("") : "");
+}
+
+$("#entries-chips").addEventListener("click", (ev) => {
+  const c = ev.target.closest("[data-chip-type]");
+  if (!c) return;
+  const { chipType: type, chipValue: value } = c.dataset;
+  chipFilter = chipFilter && chipFilter.type === type && chipFilter.value === value ? null : { type, value };
+  renderChips();
+  renderEntries();
+});
 
 const chip = (v) => `<button type="button" class="chip" data-check="${esc(v)}">${esc(v)}</button>`;
 
@@ -228,6 +334,10 @@ function renderEntries() {
 
   const rows = overview.entries.filter((e) => {
     if (source === "fail2ban" && !e.jails.length) return false;
+    if (source === "local" && !e.jails.some((j) => !j.includes("@"))) return false;
+    if (source.startsWith("src:") && !e.jails.some((j) => j.endsWith(`@${source.slice(4)}`))) return false;
+    if (chipFilter && chipFilter.type === "country" && (e.country || "??") !== chipFilter.value) return false;
+    if (chipFilter && chipFilter.type === "provider" && e.as_name !== chipFilter.value) return false;
     if (source === "blacklist" && !e.blacklist) return false;
     if (source === "router" && e.sources.length) return false;
     if (source === "hold" && !e.hold) return false;
@@ -237,6 +347,7 @@ function renderEntries() {
     return true;
   });
 
+  lastRows = rows;
   const sort = $("#entries-sort").value;
   if (sort === "blocks") rows.sort((a, b) => b.blocks - a.blocks || (b.last_block || 0) - (a.last_block || 0));
   if (sort === "recent") rows.sort((a, b) => (b.last_block || 0) - (a.last_block || 0));
@@ -305,11 +416,15 @@ async function doUnban(ip) {
   const e = overview && overview.entries.find((x) => x.key === ip);
   let msg = `Desbanir ${ip} no fail2ban${e && e.jails.length ? ` (jail: ${e.jails.join(", ")})` : ""}?\n\n`
     + "O agente libera o IP nos MikroTiks em cerca de 2 segundos (desbanir pelo painel não aplica a retenção).";
+  if (e && e.jails.some((j) => j.includes("@"))) {
+    msg += "\n\nNas fontes externas o IP continua banido no servidor remoto: ele passa a ser ignorado aqui até o servidor remoto liberá-lo.";
+  }
   if (e && e.blacklist) msg += `\n\nAtenção: ${ip} também está na blacklist e continuará bloqueado nos roteadores.`;
   if (!confirm(msg)) return;
   const r = await api("/api/unban", { method: "POST", body: { ip } });
   toast(r.in_blacklist
     ? `${r.ip} desbanido de ${r.jails.join(", ")}, mas continua bloqueado pela blacklist.`
+    : r.remote.length ? `${r.ip} desbanido de ${r.jails.join(", ")} (nas fontes externas fica ignorado até o servidor remoto liberar).`
     : `${r.ip} desbanido de ${r.jails.join(", ")}. O agente está liberando nos MikroTiks…`, r.in_blacklist ? "warn" : "ok");
   refreshSoon();
 }
@@ -376,6 +491,118 @@ $("#bl-form").addEventListener("submit", async (ev) => {
   }
 });
 ["#entries-filter", "#entries-source", "#entries-diff", "#entries-sort"].forEach((s) => $(s).addEventListener("input", renderEntries));
+
+// ---------------------------------------------------------------------------
+// exportacao da tabela de bloqueios (o que esta filtrado na tela)
+// ---------------------------------------------------------------------------
+function entriesFilterText() {
+  return [$("#entries-filter").value.trim() && `texto "${$("#entries-filter").value.trim()}"`,
+    $("#entries-source").value && `origem ${$("#entries-source").value}`,
+    $("#entries-diff").checked && "só divergências",
+    chipFilter && `${chipFilter.type === "country" ? "país" : "provedor"} ${chipFilter.value}`].filter(Boolean).join(", ");
+}
+
+function exportEntries(format) {
+  if (!overview) return;
+  const routers = overview.routers;
+  const rows = lastRows.map((e) => {
+    const row = {
+      ip: e.key, pais: e.country || "", provedor: [e.asn, e.as_name].filter(Boolean).join(" "),
+      bloqueios: e.blocks, ultimo_bloqueio: e.last_block ? fmtDateTime(e.last_block) : "",
+      fail2ban: e.jails.join(","), blacklist: e.blacklist ? "sim" : "",
+      retido_ate: e.hold ? fmtDateTime(e.hold.release_at) : "", observacao: e.note || "",
+    };
+    routers.forEach((r) => { row[`mikrotik_${r.name}`] = e.routers[r.id] || ""; });
+    return row;
+  });
+  let body;
+  if (format === "json") {
+    body = new Blob([JSON.stringify(rows, null, 2)], { type: "application/json" });
+  } else {
+    // ; e BOM para o Excel; celulas que comecam com = + - @ viram texto (nao formula)
+    const cell = (v) => {
+      let t = String(v ?? "");
+      if (/^[=+\-@]/.test(t)) t = `'${t}`;
+      return /[";\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+    };
+    const head = rows.length ? Object.keys(rows[0]) : ["ip"];
+    body = new Blob(["\ufeff" + [head.join(";"), ...rows.map((r) => head.map((k) => cell(r[k])).join(";"))].join("\r\n")],
+      { type: "text/csv;charset=utf-8" });
+  }
+  const d = new Date();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(body);
+  a.download = `bloqueios-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.${format}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  api("/api/entries/exported", { method: "POST", body: { format, count: rows.length, filter: entriesFilterText() } }).catch(() => {});
+  toast(`${rows.length} bloqueio(s) exportado(s) em ${format.toUpperCase()}.`);
+}
+$("#entries-csv").addEventListener("click", () => exportEntries("csv"));
+$("#entries-json").addEventListener("click", () => exportEntries("json"));
+
+// ---------------------------------------------------------------------------
+// reincidentes: IPs que o fail2ban bloqueou muitas vezes -> blacklist com validade
+// ---------------------------------------------------------------------------
+const rdlg = $("#repeat-dialog");
+const rform = $("#repeat-form");
+const R = (n) => rform.elements.namedItem(n);
+let repeatItems = [];
+
+async function previewRepeat() {
+  const min = R("min").value || 5;
+  const days = R("days").value || 30;
+  R("comment").value = `reincidente: ${min}+ bloqueios em ${days} dias`;
+  const box = $("#repeat-result");
+  const save = $("#repeat-save");
+  save.disabled = true;
+  box.innerHTML = '<p class="muted">Consultando o histórico…</p>';
+  try {
+    const d = await api(`/api/repeat-offenders?min=${encodeURIComponent(min)}&days=${encodeURIComponent(days)}`);
+    repeatItems = d.items;
+    const skipped = Object.entries(d.skipped).map(([k, n]) => `${n} ${k}`).join(" · ");
+    box.innerHTML = (d.items.length
+      ? `<p class="small">${d.items.length} IP(s) bloqueados pelo menos ${d.min} vezes em ${d.days} dias:</p>
+         <div class="table-wrap"><table class="table"><thead><tr><th>IP</th><th>país</th><th class="num">bloqueios</th><th>jail</th><th>último</th></tr></thead><tbody>`
+        + d.items.map((i) => `<tr><td class="mono">${esc(i.ip)}</td><td class="nowrap">${countryLabel(i.country)}</td>
+            <td class="num">${i.blocks}</td><td>${i.jails.map((j) => `<span class="pill">${esc(j)}</span>`).join(" ")}</td>
+            <td class="nowrap">${fmtTs(i.last)}</td></tr>`).join("") + "</tbody></table></div>"
+      : `<p class="muted">Nenhum IP novo bloqueado pelo menos ${d.min} vezes em ${d.days} dias.</p>`)
+      + (skipped ? `<p class="muted small">Fora da lista: ${esc(skipped)}.</p>` : "");
+    save.disabled = !d.items.length;
+    save.textContent = d.items.length ? `Incluir ${d.items.length} IP(s) na blacklist` : "Incluir na blacklist";
+  } catch (e) {
+    box.innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+  }
+}
+
+$("#repeat-open").addEventListener("click", () => {
+  rform.reset();
+  repeatItems = [];
+  rdlg.showModal();
+  previewRepeat();
+});
+$("#repeat-cancel").addEventListener("click", () => rdlg.close());
+$("#repeat-preview").addEventListener("click", previewRepeat);
+["min", "days"].forEach((n) => R(n).addEventListener("input", () => { $("#repeat-save").disabled = true; }));
+rform.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!repeatItems.length) return;
+  const expires = Number(R("expires").value);
+  const label = R("expires").selectedOptions[0].textContent;
+  if (!confirm(`Incluir ${repeatItems.length} IP(s) na blacklist (${label})?\n\nEles serão bloqueados em todos os MikroTiks.`)) return;
+  try {
+    const r = await api("/api/blacklist/bulk", { method: "POST",
+      body: { entries: repeatItems.map((i) => i.ip), expires, comment: R("comment").value.trim(), origin: "reincidentes" } });
+    rdlg.close();
+    toast(`${r.added} IP(s) incluído(s) na blacklist${r.existing ? ` (${r.existing} já estavam)` : ""}${r.refused.length ? `; ${r.refused.length} recusado(s)` : ""}.`);
+    refreshSoon();
+  } catch (e) {
+    $("#repeat-result").insertAdjacentHTML("afterbegin", `<div class="alert">${esc(e.message)}</div>`);
+  }
+});
 
 // ---------------------------------------------------------------------------
 // consulta de IP
@@ -647,14 +874,167 @@ $("#delete-confirm").addEventListener("click", async () => {
 });
 
 // ---------------------------------------------------------------------------
+// fontes externas (outros servidores com fail2ban, lidos por SSH)
+// ---------------------------------------------------------------------------
+let sourcesData = null;
+const srcDlg = $("#source-dialog");
+const srcForm = $("#source-form");
+const S = (n) => srcForm.elements.namedItem(n);
+let editingSource = null;
+
+async function loadSources() {
+  try {
+    sourcesData = await api("/api/sources");
+    $("#sources-error").innerHTML = "";
+    renderSources();
+  } catch (e) {
+    $("#sources-error").innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+  }
+}
+
+function sourceStatus(src) {
+  const h = src.health;
+  if (!src.enabled) return '<span class="pill warn">desativada</span>';
+  if (h && h.fails) {
+    return `<span class="pill bad">falhando</span><div class="muted small">${esc(h.last_error)}</div>`
+      + (src.fetched_at ? `<div class="muted small">última lista boa: ${fmtTs(src.fetched_at)}${src.stale ? " (expirada)" : ""}</div>` : "");
+  }
+  if (src.stale) return `<span class="pill bad">lista expirada</span><div class="muted small">lida pela última vez ${fmtTs(src.fetched_at)}</div>`;
+  if (src.fetched_at) return `<span class="pill ok">em dia</span><div class="muted small">lida ${fmtTs(src.fetched_at)}</div>`;
+  return '<span class="pill">aguardando a 1ª leitura</span>';
+}
+
+function renderSources() {
+  const d = sourcesData;
+  $("#count-sources").textContent = d.sources.length || "";
+  $("#source-authkeys").textContent = d.authorized_keys || `não foi possível gerar a chave do agente: ${d.key_error || "?"}`;
+  $("#source-authkeys-root").textContent = d.authorized_keys_root || "—";
+  $("#source-stale").textContent = d.source_stale || "tempo indeterminado";
+  $("#sources-table").innerHTML = `<thead><tr><th>nome</th><th>servidor</th><th>jails</th><th>situação</th><th class="num">IPs</th><th>chave do servidor</th><th>última alteração</th><th></th></tr></thead><tbody>`
+    + (d.sources.length ? d.sources.map((src) => `<tr>
+        <td><strong>${esc(src.name)}</strong></td>
+        <td class="mono small">${esc(src.username)}@${esc(src.host)}${src.port !== 22 ? `:${src.port}` : ""}<div class="muted">a cada ${src.interval} s</div></td>
+        <td class="small">${src.jails ? esc(src.jails) : '<span class="muted">todas</span>'}</td>
+        <td>${sourceStatus(src)}</td>
+        <td class="num" title="${esc(Object.entries(src.jail_counts).map(([j, n]) => `${j}: ${n}`).join(", "))}">${src.fetched_at ? src.ip_count : "—"}</td>
+        <td class="mono small">${src.host_keys.length ? src.host_keys.map(([fp, type]) => `<div title="${esc(type)}">${esc(fp.slice(0, 22))}…</div>`).join("") : '<span class="muted">ainda não conectou</span>'}</td>
+        <td class="small muted nowrap">${esc(src.updated_by || "")} ${fmtTs(src.updated_at)}</td>
+        <td><div class="actions">
+          <button class="btn small" data-src-act="test" data-id="${esc(src.id)}">Testar</button>
+          <button class="btn small" data-src-act="edit" data-id="${esc(src.id)}">Editar</button>
+          ${src.host_keys.length ? `<button class="btn small" data-src-act="forget" data-id="${esc(src.id)}" title="use se o servidor foi reinstalado e a chave dele mudou">Esquecer chave</button>` : ""}
+          <button class="btn small" data-src-act="delete" data-id="${esc(src.id)}">Excluir</button>
+        </div></td></tr>`).join("")
+      : '<tr><td colspan="8" class="empty">nenhuma fonte cadastrada: só o fail2ban deste servidor alimenta os bloqueios</td></tr>')
+    + "</tbody>";
+}
+
+function sourceTestText(t) {
+  const keys = t.host_keys && t.host_keys.length ? ` Chave do servidor: ${t.host_keys.map(([fp]) => fp).join(", ")}.` : "";
+  if (!t.ok) return [false, `Falhou: ${t.error}.${keys}`];
+  const jails = Object.entries(t.jails).map(([j, n]) => `${j} (${n})`).join(", ") || "nenhuma jail ativa";
+  return [true, `Conexão OK: ${t.total} IP(s) banido(s). Jails: ${jails}. Replicadas: ${t.replicated.join(", ") || "nenhuma"}.${keys}`];
+}
+
+$("#sources-table").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("[data-src-act]");
+  if (!btn) return;
+  const src = sourcesData.sources.find((x) => x.id === btn.dataset.id);
+  if (!src) return;
+  const act = btn.dataset.srcAct;
+  if (act === "edit") return openSourceDialog(src);
+  btn.disabled = true;
+  try {
+    if (act === "test") {
+      btn.textContent = "Testando…";
+      alert(`${src.name}: ${sourceTestText(await api("/api/sources/test", { method: "POST", body: { id: src.id } }))[1]}`);
+    }
+    if (act === "forget" && confirm(`Esquecer a chave gravada do servidor ${src.host}?\n\nUse só se ele foi reinstalado. Na próxima leitura a chave nova é aceita e gravada.`)) {
+      await api(`/api/sources/${src.id}/forget-host`, { method: "POST" });
+      toast(`Chave de ${src.host} esquecida.`);
+    }
+    if (act === "delete" && confirm(`Excluir a fonte ${src.name}?\n\nOs IPs que só ela banía saem dos MikroTiks (sem retenção).`)) {
+      await api(`/api/sources/${src.id}`, { method: "DELETE" });
+      toast(`Fonte ${src.name} excluída.`);
+      refreshSoon();
+    }
+  } catch (e) {
+    toast(e.message, "bad");
+  } finally {
+    btn.disabled = false;
+    if (act === "test") btn.textContent = "Testar";
+    loadSources();
+  }
+});
+
+function openSourceDialog(src) {
+  editingSource = src || null;
+  srcForm.reset();
+  $("#source-dialog-title").textContent = src ? `Editar ${src.name}` : "Cadastrar fonte";
+  $("#source-test-result").innerHTML = "";
+  if (src) {
+    ["name", "host", "username", "port", "jails", "interval"].forEach((k) => { S(k).value = src[k]; });
+    S("enabled").checked = src.enabled;
+  } else {
+    S("username").value = "f2b";
+    S("enabled").checked = true;
+  }
+  srcDlg.showModal();
+}
+
+function sourceFormData() {
+  return {
+    id: editingSource ? editingSource.id : undefined,
+    name: S("name").value.trim(), host: S("host").value.trim(), username: S("username").value.trim(),
+    port: S("port").value ? Number(S("port").value) : 22, jails: S("jails").value.trim(),
+    interval: S("interval").value ? Number(S("interval").value) : 300, enabled: S("enabled").checked,
+  };
+}
+
+$("#source-add").addEventListener("click", () => openSourceDialog(null));
+$("#source-cancel").addEventListener("click", () => srcDlg.close());
+$("#source-test").addEventListener("click", async () => {
+  const box = $("#source-test-result");
+  box.innerHTML = '<p class="muted">Conectando por SSH…</p>';
+  try {
+    const [ok, text] = sourceTestText(await api("/api/sources/test", { method: "POST", body: sourceFormData() }));
+    box.innerHTML = `<div class="alert ${ok ? "ok" : ""}">${esc(text)}</div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+  }
+});
+srcForm.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const save = $("#source-save");
+  save.disabled = true;
+  try {
+    if (editingSource) await api(`/api/sources/${editingSource.id}`, { method: "PUT", body: sourceFormData() });
+    else await api("/api/sources", { method: "POST", body: sourceFormData() });
+    srcDlg.close();
+    toast("Fonte salva. O agente lê o servidor em alguns segundos.");
+    loadSources();
+    refreshSoon();
+  } catch (e) {
+    $("#source-test-result").innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+  } finally {
+    save.disabled = false;
+  }
+});
+
+// ---------------------------------------------------------------------------
 // estatisticas
 // ---------------------------------------------------------------------------
 let statsHours = 24;
 let statsData = null;
 
+const PERIOD_LABEL = { 24: "24 h", 168: "7 dias", 720: "30 dias", 2160: "90 dias", 8760: "1 ano" };
+
 async function loadStats() {
+  const params = new URLSearchParams({ hours: statsHours });
+  if ($("#stats-country").value) params.set("country", $("#stats-country").value);
+  if ($("#stats-jail").value) params.set("jail", $("#stats-jail").value);
   try {
-    statsData = await api(`/api/stats?hours=${statsHours}`);
+    statsData = await api(`/api/stats?${params}`);
     $("#stats-error").innerHTML = "";
     renderStats();
   } catch (e) {
@@ -667,12 +1047,27 @@ $$(".segmented button").forEach((b) => b.addEventListener("click", () => {
   $$(".segmented button").forEach((x) => x.classList.toggle("active", x === b));
   loadStats();
 }));
+["#stats-country", "#stats-jail"].forEach((sel) => $(sel).addEventListener("change", loadStats));
+
+// opcoes dos filtros: os paises/jails do periodo (mantem a escolha atual mesmo fora da lista)
+function fillFilter(sel, first, items) {
+  const el = $(sel);
+  const cur = el.value;
+  const opts = items.slice();
+  if (cur && !opts.some(([v]) => v === cur)) opts.unshift([cur, cur]);
+  el.innerHTML = `<option value="">${first}</option>` + opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+  el.value = cur;
+}
 
 function renderStats() {
   const s = statsData;
   const t = s.totals;
   const m = s.meta;
-  const period = s.hours === 24 ? "24 h" : `${s.hours / 24} dias`;
+  const period = PERIOD_LABEL[s.hours] || `${s.hours / 24} dias`;
+  const daily = s.bucket === "day";
+  fillFilter("#stats-country", "todos os países",
+    s.top_countries.map((c) => [c.country || "??", c.country ? `${flag(c.country)} ${countryName(c.country)}` : "desconhecido"]));
+  fillFilter("#stats-jail", "todas as jails", s.top_jails.map((j) => [j.jail, j.jail]));
   $("#stats-meta").innerHTML = [
     m.events ? (m.events_since ? `histórico desde ${fmtTs(m.events_since)}` : "histórico vazio") : "histórico desativado",
     m.ipinfo ? `países: ipinfo (${m.ipinfo.cached} IP(s) em cache${m.ipinfo.queued ? `, ${m.ipinfo.queued} na fila` : ""})`
@@ -686,15 +1081,19 @@ function renderStats() {
     [t.unblocks_1h, "desbloqueios na última hora"],
     [t.blocks, `bloqueios em ${period}`],
     [t.unblocks, `desbloqueios em ${period}`],
-    [t.avg_per_hour.toLocaleString("pt-BR"), "bloqueios por hora (média)"],
+    daily ? [t.avg_per_day.toLocaleString("pt-BR"), "bloqueios por dia (média)"]
+      : [t.avg_per_hour.toLocaleString("pt-BR"), "bloqueios por hora (média)"],
     [s.unique_ips, `IPs distintos bloqueados em ${period}`],
   ].map(([v, l]) => `<div class="stat"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join("");
-  $("#chart-title").textContent = `Bloqueios e desbloqueios por hora · ${period}`
-    + (t.peak_ts ? ` · pico de ${t.peak_blocks} às ${fmtTs(t.peak_ts)}` : "");
+  const filt = [s.filter.country && `país ${s.filter.country === "??" ? "desconhecido" : countryName(s.filter.country)}`,
+    s.filter.jail && `jail ${s.filter.jail}`].filter(Boolean).join(", ");
+  $("#chart-title").textContent = `Bloqueios e desbloqueios por ${daily ? "dia" : "hora"} · ${period}`
+    + (filt ? ` · ${filt}` : "")
+    + (t.peak_ts ? ` · pico de ${t.peak_blocks} ${daily ? `em ${fmtDay(t.peak_ts)}` : `às ${fmtTs(t.peak_ts)}`}` : "");
 
-  drawHourly(s.series);
-  $("#hourly-table").innerHTML = "<thead><tr><th>hora</th><th class=\"num\">bloqueios</th><th class=\"num\">desbloqueios</th></tr></thead><tbody>"
-    + s.series.slice().reverse().map((p) => `<tr><td>${fmtTs(p.ts)}</td><td class="num">${p.blocks}</td><td class="num">${p.unblocks}</td></tr>`).join("")
+  drawHourly(s.series, daily);
+  $("#hourly-table").innerHTML = `<thead><tr><th>${daily ? "dia" : "hora"}</th><th class="num">bloqueios</th><th class="num">desbloqueios</th></tr></thead><tbody>`
+    + s.series.slice().reverse().map((p) => `<tr><td>${daily ? fmtDay(p.ts) : fmtTs(p.ts)}</td><td class="num">${p.blocks}</td><td class="num">${p.unblocks}</td></tr>`).join("")
     + "</tbody>";
 
   $("#top-ips-period").textContent = `(${period})`;
@@ -732,8 +1131,11 @@ function hbars(sel, items) {
   $$(`${sel} .hbar-fill`).forEach((el) => { el.style.width = `${el.dataset.w}%`; });
 }
 
-// barras agrupadas por hora: azul = bloqueios, laranja = desbloqueios, um eixo so
-function drawHourly(series) {
+const fmtDay = (ts) => { const d = new Date(ts * 1000); return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`; };
+const MONTHS = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+
+// barras agrupadas por hora (ou dia): azul = bloqueios, laranja = desbloqueios, um eixo so
+function drawHourly(series, daily = false) {
   const box = $("#hourly-chart");
   const W = Math.max(320, box.clientWidth || 900);
   const H = 240;
@@ -762,7 +1164,7 @@ function drawHourly(series) {
     grid += `<line class="grid" x1="${M.left}" x2="${W - M.right}" y1="${y(v)}" y2="${y(v)}"/>`
       + `<text class="axis" x="${M.left - 6}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
   }
-  const every = n <= 24 ? 3 : 24;
+  const every = daily ? (n <= 31 ? 5 : 14) : (n <= 24 ? 3 : 24);
   // ate 48 h: barras agrupadas; acima disso as barras ficariam com 1 px, entao vira linha
   const asLines = n > 48;
   let labels = "";
@@ -775,14 +1177,15 @@ function drawHourly(series) {
     const cx = M.left + slot * i + slot / 2;
     if (!asLines) bars += bar(cx - bw - gap / 2, p.blocks, "b1") + bar(cx + gap / 2, p.unblocks, "b2");
     const d = new Date(p.ts * 1000);
-    if (d.getHours() % every === 0) {
-      const txt = n <= 24 ? `${pad(d.getHours())}h` : `${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
-      labels += `<text class="axis" x="${cx}" y="${H - 8}" text-anchor="middle">${txt}</text>`;
-    }
+    let txt = null;
+    if (daily && n > 92) txt = d.getDate() === 1 ? MONTHS[d.getMonth()] : null;  // 1 ano: um rotulo por mes
+    else if (daily) txt = (n - 1 - i) % every === 0 ? `${pad(d.getDate())}/${pad(d.getMonth() + 1)}` : null;
+    else if (d.getHours() % every === 0) txt = n <= 24 ? `${pad(d.getHours())}h` : `${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
+    if (txt) labels += `<text class="axis" x="${cx}" y="${H - 8}" text-anchor="middle">${txt}</text>`;
   });
 
   box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img"
-      aria-label="Bloqueios e desbloqueios por hora">${grid}<g>${bars}</g>${labels}
+      aria-label="Bloqueios e desbloqueios por ${daily ? "dia" : "hora"}">${grid}<g>${bars}</g>${labels}
       <line class="hover-line" x1="0" x2="0" y1="${M.top}" y2="${M.top + ih}" visibility="hidden"/></svg>
     <div class="chart-tip" hidden></div>`;
 
@@ -798,7 +1201,9 @@ function drawHourly(series) {
     const cx = M.left + slot * i + slot / 2;
     line.setAttribute("x1", cx); line.setAttribute("x2", cx); line.setAttribute("visibility", "visible");
     const end = new Date((p.ts + 3600) * 1000);
-    tip.innerHTML = `<div class="tip-title">${fmtTs(p.ts)}–${pad(end.getHours())}:00</div>
+    const when = daily ? `${fmtDay(p.ts)} (${new Date(p.ts * 1000).toLocaleDateString("pt-BR", { weekday: "short" })})`
+      : `${fmtTs(p.ts)}–${pad(end.getHours())}:00`;
+    tip.innerHTML = `<div class="tip-title">${when}</div>
       <div><span class="swatch s1"></span>bloqueios <strong>${p.blocks}</strong></div>
       <div><span class="swatch s2"></span>desbloqueios <strong>${p.unblocks}</strong></div>`;
     tip.hidden = false;
@@ -817,7 +1222,7 @@ function niceStep(max) {
 }
 
 window.addEventListener("resize", () => {
-  if (statsData && $("#tab-stats").classList.contains("active")) drawHourly(statsData.series);
+  if (statsData && $("#tab-stats").classList.contains("active")) drawHourly(statsData.series, statsData.bucket === "day");
 });
 
 // ---------------------------------------------------------------------------
@@ -1154,18 +1559,27 @@ $("#log-refresh").addEventListener("click", loadLog);
 // ---------------------------------------------------------------------------
 // inicio e atualizacao automatica
 // ---------------------------------------------------------------------------
+// cada aba tem o seu intervalo (ex.: log a cada 5 s, estatisticas a cada 5 min), lembrado no navegador
+const AUTO_TABS = { overview: () => loadOverview(), stats: () => loadStats(), log: () => loadLog(), sources: () => loadSources() };
 let timer = null;
-function setAuto(on) {
+function applyAuto() {
   clearInterval(timer);
-  timer = on ? setInterval(() => {
-    loadOverview();
-    if ($("#tab-log").classList.contains("active")) loadLog();
-    if ($("#tab-stats").classList.contains("active")) loadStats();
-  }, 30000) : null;
-  try { localStorage.setItem("f2b-auto", on ? "1" : "0"); } catch (_) { /* sem storage */ }
+  timer = null;
+  const fn = AUTO_TABS[currentTab];
+  let secs = 0;
+  try { secs = Number(localStorage.getItem(`f2b-auto-${currentTab}`) || 0); } catch (_) { /* sem storage */ }
+  const sel = $("#auto");
+  sel.disabled = !fn;
+  sel.value = fn ? String(secs) : "0";
+  if (sel.value !== String(secs)) sel.value = "0";
+  if (fn && Number(sel.value)) timer = setInterval(fn, Number(sel.value) * 1000);
 }
-$("#auto").addEventListener("change", (ev) => setAuto(ev.target.checked));
+$("#auto").addEventListener("change", (ev) => {
+  try { localStorage.setItem(`f2b-auto-${currentTab}`, ev.target.value); } catch (_) { /* sem storage */ }
+  applyAuto();
+});
 $("#refresh").addEventListener("click", loadOverview);
+setInterval(loadHealth, 60000);  // alertas e titulo da aba, mesmo com outra aba aberta
 
 (async function init() {
   try {
@@ -1176,15 +1590,16 @@ $("#refresh").addEventListener("click", loadOverview);
   applyRole();
   $("#change-pass").hidden = me.access === "google";  // a senha e a da conta Google
   let tab = "overview";
-  let auto = false;
   try {
     tab = localStorage.getItem("f2b-tab") || tab;
-    auto = localStorage.getItem("f2b-auto") === "1";
+    // versao anterior: um "atualizar a cada 30 s" so, para todas as abas
+    if (localStorage.getItem("f2b-auto") === "1" && localStorage.getItem("f2b-auto-overview") === null) {
+      localStorage.setItem("f2b-auto-overview", "30");
+    }
+    localStorage.removeItem("f2b-auto");
   } catch (_) { /* sem storage */ }
   const btn = $(`.tabs [data-tab="${tab}"]`);
   if (!btn || btn.hidden) tab = "overview";
-  $("#auto").checked = auto;
-  setAuto(auto);
   showTab(tab);
   loadOverview();
 })();

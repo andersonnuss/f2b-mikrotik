@@ -306,3 +306,22 @@ details.history ul { margin: 4px 0 0; padding-left: 16px; }
 .grid-2 > *, .stats > *, .router-cards > * { min-width: 0; }
 .bl-item { flex-wrap: wrap; }
 .bl-form select { min-width: 0; }
+
+/* alertas de saude (roteadores, fontes, fail2ban) */
+.health-alert { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.health-alert strong { white-space: nowrap; }
+.health-alert .err { font-family: var(--mono); font-size: 12px; opacity: .85; word-break: break-word; }
+
+/* chips de filtro rapido (pais e provedor) */
+.chip-filters { margin: 0 0 10px; }
+.chip-filters .chip { font-family: inherit; }
+.chip-filters .chip.active { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.chip-filters .chip-label { font-size: 12px; color: var(--muted); align-self: center; margin-right: 2px; }
+
+/* fontes externas e reincidentes */
+pre.code { background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+  font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
+.steps { padding-left: 18px; line-height: 1.6; }
+dialog.wide { width: min(760px, calc(100vw - 32px)); }
+.toolbar input.num-input { width: 70px; min-width: 0; flex: none; }
+.repeat-result { max-height: 45vh; overflow: auto; }

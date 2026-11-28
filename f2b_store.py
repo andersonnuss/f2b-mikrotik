@@ -45,7 +45,13 @@ SETTINGS = {
                     "retencao no MikroTik depois que o fail2ban libera (ex.: 7d; vazio = segue o fail2ban)"),
     "router_hold_increment": ("bool", False, None, None, "dobrar a retencao a cada reincidencia (em 30 dias)"),
     "router_hold_max": ("duration", "90d", None, None, "retencao maxima com reincidencia"),
+    "source_stale": ("duration", "24h", None, None,
+                     "fonte externa sem resposta: depois deste tempo os IPs dela deixam de valer (vazio = nunca)"),
 }
+HEALTH_WINDOW = 86400  # falhas recentes guardadas por roteador/fonte (para o alerta de instabilidade)
+SOURCE_KINDS = ("ssh",)
+SOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,30}$")  # vai no nome da jail: "sshd@web01"
+SSH_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
 HOLD_WINDOW = 30 * 86400  # reincidencia: nova liberacao ate 30 dias depois da anterior
 DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
@@ -152,6 +158,17 @@ class ConfigStore:
                 first_at INTEGER, last_unban INTEGER, cycles INTEGER NOT NULL DEFAULT 0, release_at INTEGER,
                 ended INTEGER NOT NULL DEFAULT 1, released_by TEXT, released_at INTEGER, skip_until INTEGER);
             CREATE INDEX IF NOT EXISTS holds_release ON holds (ended, release_at);
+            CREATE TABLE IF NOT EXISTS health (key TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+                fails INTEGER NOT NULL DEFAULT 0, last_ok INTEGER, last_fail INTEGER,
+                last_error TEXT NOT NULL DEFAULT '', recent TEXT NOT NULL DEFAULT '[]');
+            CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                kind TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL,
+                jails TEXT NOT NULL DEFAULT '', interval INTEGER NOT NULL, enabled INTEGER NOT NULL,
+                created_at INTEGER, created_by TEXT, updated_at INTEGER, updated_by TEXT);
+            CREATE TABLE IF NOT EXISTS source_snapshots (source_id TEXT PRIMARY KEY, fetched_at INTEGER NOT NULL,
+                data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS source_ignores (source_id TEXT NOT NULL, ip TEXT NOT NULL, created_at INTEGER,
+                created_by TEXT, PRIMARY KEY (source_id, ip));
         """)
         # 2.2: e-mail do usuario (minusculo, unico), usado tambem para entrar com a conta Google
         if "email" not in [r[1] for r in self.db.execute("PRAGMA table_info(users)")]:
@@ -365,8 +382,154 @@ class ConfigStore:
         router = self.get_router(rid)
         with self._tx() as db:
             db.execute("DELETE FROM routers WHERE id = ?", (rid,))
+            db.execute("DELETE FROM health WHERE key = ?", (rid,))
         self.audit(actor, "roteador.removido", router["name"], dict(details or {}, host=router["host"]), ip)
         return router
+
+    # -- saude de roteadores e fontes (gravada pelo agente, lida pelo painel) ---------
+    def health_report(self, key, kind, name, error=None):
+        """Registra o resultado de uma tentativa do agente. error None = sucesso."""
+        t = now()
+        with self._tx() as db:
+            row = db.execute("SELECT * FROM health WHERE key = ?", (key,)).fetchone()
+            recent = [x for x in json.loads(row["recent"]) if t - x < HEALTH_WINDOW] if row else []
+            if error is None:
+                # sucesso repetido: grava no maximo a cada 5 min (o agente sincroniza a cada minuto)
+                if row and not row["fails"] and row["name"] == name and row["last_ok"] and t - row["last_ok"] < 300:
+                    return
+                db.execute("INSERT OR REPLACE INTO health (key, kind, name, fails, last_ok, last_fail, last_error, "
+                           "recent) VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
+                           (key, kind, name, t, row["last_fail"] if row else None,
+                            row["last_error"] if row else "", json.dumps(recent)))
+            else:
+                recent = (recent + [t])[-500:]
+                db.execute("INSERT OR REPLACE INTO health (key, kind, name, fails, last_ok, last_fail, last_error, "
+                           "recent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (key, kind, name, (row["fails"] if row else 0) + 1, row["last_ok"] if row else None, t,
+                            str(error)[:300], json.dumps(recent)))
+
+    def health(self):
+        """Estado de cada roteador/fonte, com as falhas das ultimas 6 e 24 h."""
+        t = now()
+        out = []
+        for r in self.query("SELECT * FROM health ORDER BY kind, name"):
+            recent = json.loads(r.pop("recent") or "[]")
+            r["fails_6h"] = sum(1 for x in recent if t - x < 6 * 3600)
+            r["fails_24h"] = sum(1 for x in recent if t - x < HEALTH_WINDOW)
+            out.append(r)
+        return out
+
+    def health_delete(self, key):
+        with self._tx() as db:
+            db.execute("DELETE FROM health WHERE key = ?", (key,))
+
+    # -- fontes externas de fail2ban (outros servidores, via SSH) ----------------------
+    def sources(self):
+        return [dict(r, enabled=bool(r["enabled"]))
+                for r in self.query("SELECT * FROM sources ORDER BY created_at, name")]
+
+    def get_source(self, sid):
+        for s in self.sources():
+            if s["id"] == sid:
+                return s
+        raise StoreError("fonte nao encontrada", 404)
+
+    def validate_source(self, data, current=None):
+        if not isinstance(data, dict):
+            raise StoreError("dados invalidos")
+
+        def field(key, default=""):
+            value = data.get(key, current.get(key) if current else default)
+            return "" if value is None else str(value).strip()
+
+        name = field("name")
+        if not SOURCE_NAME_RE.match(name):
+            raise StoreError("nome invalido: use 1 a 30 letras, numeros ou . _ - (aparece como jail@nome)")
+        other = [s for s in self.sources() if s["name"].lower() == name.lower() and (not current or s["id"] != current["id"])]
+        if other:
+            raise StoreError("ja existe uma fonte chamada %s" % name, 409)
+        kind = field("kind", "ssh")
+        if kind not in SOURCE_KINDS:
+            raise StoreError("tipo de fonte invalido")
+        host = field("host")
+        if not host or host.startswith("-") or not HOST_RE.match(host):
+            raise StoreError("host invalido")
+        username = field("username", "root")
+        if not SSH_USER_RE.match(username):
+            raise StoreError("usuario SSH invalido")
+        try:
+            port = int(field("port", "22") or 22)
+            interval = int(field("interval", "300") or 300)
+        except ValueError:
+            raise StoreError("porta ou intervalo invalido")
+        if not 1 <= port <= 65535 or not 60 <= interval <= 3600:
+            raise StoreError("porta (1-65535) ou intervalo (60-3600 s) fora do intervalo")
+        jails = ",".join(sorted({j for j in re.split(r"[,\s]+", field("jails")) if j}))
+        if jails and not re.match(r"^[A-Za-z0-9_.,-]+$", jails):
+            raise StoreError("jails invalidas")
+        enabled = data.get("enabled", current["enabled"] if current else True)
+        return dict(id=current["id"] if current else secrets.token_hex(4), name=name, kind=kind, host=host, port=port,
+                    username=username, jails=jails, interval=interval, enabled=bool(enabled))
+
+    def save_source(self, source, actor, ip="", created=False):
+        fields = ("name", "kind", "host", "port", "username", "jails", "interval", "enabled")
+        before = None if created else self.get_source(source["id"])
+        with self._tx() as db:
+            if created:
+                db.execute("INSERT INTO sources (id, name, kind, host, port, username, jails, interval, enabled, "
+                           "created_at, created_by, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (source["id"], source["name"], source["kind"], source["host"], source["port"],
+                            source["username"], source["jails"], source["interval"], int(source["enabled"]),
+                            now(), actor, now(), actor))
+            else:
+                db.execute("UPDATE sources SET name=?, kind=?, host=?, port=?, username=?, jails=?, interval=?, "
+                           "enabled=?, updated_at=?, updated_by=? WHERE id=?",
+                           (source["name"], source["kind"], source["host"], source["port"], source["username"],
+                            source["jails"], source["interval"], int(source["enabled"]), now(), actor, source["id"]))
+        if created:
+            self.audit(actor, "fonte.criada", source["name"], {k: source[k] for k in fields if k != "name"}, ip)
+        else:
+            self.audit(actor, "fonte.alterada", source["name"],
+                       {k: [before[k], source[k]] for k in fields if before[k] != source[k]}, ip)
+        return source
+
+    def delete_source(self, sid, actor, ip=""):
+        source = self.get_source(sid)
+        with self._tx() as db:
+            db.execute("DELETE FROM sources WHERE id = ?", (sid,))
+            db.execute("DELETE FROM source_snapshots WHERE source_id = ?", (sid,))
+            db.execute("DELETE FROM source_ignores WHERE source_id = ?", (sid,))
+            db.execute("DELETE FROM health WHERE key = ?", ("fonte:" + sid,))
+        self.audit(actor, "fonte.removida", source["name"], {"host": source["host"]}, ip)
+        return source
+
+    def source_snapshots(self):
+        """{source_id: {"fetched_at": ts, "jails": {jail: [ips]}}} - a ultima lista boa de cada fonte."""
+        out = {}
+        for r in self.query("SELECT * FROM source_snapshots"):
+            try:
+                out[r["source_id"]] = {"fetched_at": r["fetched_at"], "jails": json.loads(r["data"])}
+            except ValueError:
+                pass
+        return out
+
+    def save_source_snapshot(self, sid, per_jail, fetched_at=None):
+        """Guarda a lista da fonte e desfaz os 'ignorar' de IPs que a fonte ja nao manda."""
+        present = {ip for ips in per_jail.values() for ip in ips}
+        with self._tx() as db:
+            db.execute("INSERT OR REPLACE INTO source_snapshots VALUES (?, ?, ?)",
+                       (sid, fetched_at or now(), json.dumps(per_jail, sort_keys=True)))
+            for row in db.execute("SELECT ip FROM source_ignores WHERE source_id = ?", (sid,)).fetchall():
+                if row["ip"] not in present:
+                    db.execute("DELETE FROM source_ignores WHERE source_id = ? AND ip = ?", (sid, row["ip"]))
+
+    def source_ignores(self):
+        return {(r["source_id"], r["ip"]) for r in self.query("SELECT source_id, ip FROM source_ignores")}
+
+    def source_ignore(self, sid, ip, actor):
+        """Desbanido no painel: a fonte continua mandando o IP, mas ele deixa de valer ate ela parar."""
+        with self._tx() as db:
+            db.execute("INSERT OR REPLACE INTO source_ignores VALUES (?, ?, ?, ?)", (sid, ip, now(), actor))
 
     # -- blacklist e whitelist ------------------------------------------------------
     def blacklist(self, include_expired=False):
@@ -393,6 +556,27 @@ class ConfigStore:
         if expires_at:
             details["expira_em"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(expires_at))
         self.audit(actor, "%s.incluido" % table, key, details or None, ip)
+
+    def blacklist_add_many(self, entries, comment, actor, ip="", expires_at=None, origin=""):
+        """Inclui varias entradas numa transacao so (ex.: reincidentes). Pula as que ja existem.
+        Retorna as incluidas."""
+        comment = re.sub(r"[\r\n]+", " ", str(comment or "")).strip()[:120]
+        added = []
+        with self._tx() as db:
+            for entry in entries:
+                key = str(entry)
+                if db.execute("SELECT 1 FROM blacklist WHERE entry = ?", (key,)).fetchone():
+                    continue
+                db.execute("INSERT INTO blacklist VALUES (?, ?, ?, ?, ?)", (key, comment, now(), actor, expires_at))
+                added.append(key)
+        for key in added:
+            details = {"comentario": comment} if comment else {}
+            if expires_at:
+                details["expira_em"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(expires_at))
+            if origin:
+                details["origem"] = origin
+            self.audit(actor, "blacklist.incluido", key, details or None, ip)
+        return added
 
     def list_remove(self, table, entry, actor, ip="", action=None):
         assert table in ("blacklist", "whitelist")

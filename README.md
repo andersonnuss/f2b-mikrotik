@@ -17,7 +17,7 @@ Replica nos MikroTiks os IPs banidos e liberados pelo fail2ban, para que o bloqu
 O agente roda como daemon (systemd) e faz duas coisas:
 
 1. **Eventos:** acompanha o `fail2ban.log` (`Ban`, `Unban`, `Restore Ban`) e sincroniza ~2 s depois. Faz o mesmo quando algo muda no painel.
-2. **Reconciliação:** a cada 60 s (configurável), compara o que deveria estar bloqueado (fail2ban + blacklist + retenções − whitelist) com a address-list de **cada** roteador e corrige as diferenças. Por isso nada se perde se um roteador cair, o agente reiniciar ou o log rotacionar.
+2. **Reconciliação:** a cada 60 s (configurável), compara o que deveria estar bloqueado (fail2ban + [fontes externas](#fontes-externas-outros-servidores-com-fail2ban) + blacklist + retenções − whitelist) com a address-list de **cada** roteador e corrige as diferenças. Por isso nada se perde se um roteador cair, o agente reiniciar ou o log rotacionar.
 
 ## Retenção no MikroTik (bloqueio maior que o do fail2ban)
 
@@ -52,6 +52,33 @@ Como a retenção funciona:
 - **Configuração sensível fica no servidor:** o que pode dar controle do servidor (caminhos de comandos e arquivos usados como root, porta e TLS do painel) **não** é editável pela web. Fica no `config.ini`.
 - **Senhas protegidas:** as senhas dos roteadores nunca vão para o navegador, e as dos usuários são guardadas com hash PBKDF2.
 - **Auditoria completa:** toda ação, de pessoas e do agente, fica registrada.
+
+## Fontes externas (outros servidores com fail2ban)
+
+Outros servidores Linux com fail2ban podem alimentar os bloqueios, **sem instalar nada neles**. O agente entra por SSH, executa `fail2ban-client banned` e bloqueia nos MikroTiks os IPs banidos lá. Cadastre na aba **Fontes** (administrador): nome, servidor, usuário SSH, porta, jails a considerar e intervalo de leitura (padrão 5 min).
+
+Para liberar o acesso no servidor remoto (a aba Fontes mostra a linha pronta, com a chave do agente):
+1. Crie um usuário só para isto: `sudo adduser --disabled-password f2b`.
+2. Permita que ele rode só a listagem como root, em `/etc/sudoers.d/f2b`:
+   ```
+   f2b ALL=(root) NOPASSWD: /usr/bin/fail2ban-client banned
+   ```
+3. Em `~f2b/.ssh/authorized_keys`, cole a linha mostrada no painel. Ela prende a chave a esse único comando:
+   ```
+   command="sudo -n /usr/bin/fail2ban-client banned",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAA... f2b-mikrotik
+   ```
+   Opcional: comece a linha com `from="IP-DO-F2B",` para aceitar a chave só a partir deste servidor.
+4. Use **Testar conexão** no cadastro: mostra quantos IPs e quais jails a fonte tem, e a impressão digital da chave do servidor, para você conferir.
+
+Como funciona:
+- **Chave do agente:** gerada na primeira vez em `/var/lib/f2b-mikrotik/ssh` (`[agent] ssh_dir`). A chave privada nunca passa pelo painel.
+- **Chave do servidor remoto:** gravada na primeira conexão e conferida nas seguintes. Se o servidor for reinstalado, use **Esquecer chave** na aba Fontes.
+- **Na tabela:** as jails aparecem como `jail@fonte` (ex.: `sshd@web01`), e o filtro de origem tem uma opção por fonte.
+- **Fonte fora do ar:** vale a última lista boa dela, e nada é removido. Depois de **24 h** sem resposta (Configurações → Fontes externas), a lista expira e os IPs dela deixam de valer. Os alertas da visão geral avisam nos dois casos.
+- **Desbanir pelo painel:** a chave só lê, então o IP continua banido no servidor remoto. Ele passa a ser **ignorado** aqui, até o servidor remoto liberá-lo. Se ele for banido de novo depois, volta a valer.
+- **Retenção:** quando o servidor remoto libera um IP, a retenção no MikroTik vale igual à do fail2ban local. Excluir ou desativar uma fonte libera os IPs dela sem retenção.
+- **Histórico:** os bloqueios e desbloqueios de cada fonte entram nas estatísticas e nas contagens.
+- **Requisitos:** fail2ban 0.11.2 ou mais novo no servidor remoto, e o cliente OpenSSH (`openssh-client`) neste servidor.
 
 ## Instalação
 
@@ -146,13 +173,20 @@ As credenciais ficam no `config.ini` e não no painel pelo mesmo motivo dos cami
 ### Abas
 
 - **Este IP está bloqueado?** Diz em quais roteadores o IP está bloqueado e por quê: jail, blacklist (com a validade) ou dentro de uma rede bloqueada. Mostra também país, provedor e histórico. Avisa quando o IP deveria estar bloqueado e não está, ou quando está na whitelist, e traz botões para desbanir e para incluir na blacklist ou tirar dela.
-- **Visão geral:** o estado de cada roteador e a tabela única de bloqueios, com fail2ban, blacklist e cada MikroTik, mais país e quantidade de bloqueios. Tem também a blacklist, com o formulário para incluir.
-- **Estatísticas:** bloqueios e desbloqueios por hora, IPs mais bloqueados, bloqueios por país e por jail, e os últimos eventos.
+- **Visão geral:** o estado de cada roteador e a tabela única de bloqueios, com fail2ban (deste servidor e das fontes externas), blacklist e cada MikroTik, mais país e quantidade de bloqueios. Também tem:
+  - **alertas** de roteador ou fonte com falha agora (vermelho) ou instável nas últimas 6 h (amarelo), com o último erro;
+  - **chips** com os países e provedores mais frequentes, que filtram a tabela com um clique;
+  - **exportação** em CSV ou JSON do que está filtrado na tela, registrada na auditoria;
+  - a blacklist, com o formulário para incluir e o botão **Importar reincidentes**.
+- **Estatísticas:** bloqueios e desbloqueios por hora (24 h e 7 dias) ou por dia (30 dias, 90 dias e 1 ano), com filtro de país e de jail no gráfico. Também os IPs mais bloqueados, os bloqueios por país e por jail, e os últimos eventos.
 - **Roteadores:** cadastrar, editar, testar a conexão e excluir MikroTiks. Todos recebem os mesmos bloqueios.
+- **Fontes:** cadastrar, testar e excluir as [fontes externas](#fontes-externas-outros-servidores-com-fail2ban), com a situação de cada uma e as instruções de acesso.
 - **Configurações:** intervalos, validade da entrada no roteador, jails replicadas, IPv6, **retenção no MikroTik**, retenção do histórico e da auditoria, fonte do país (RIRs ou ipinfo) e token do ipinfo. Também a **whitelist**, com inclusão e remoção.
 - **Usuários:** cadastrar, editar (forma de acesso, e-mail, papel, nome, ativo, nova senha) e excluir usuários.
 - **Auditoria:** a trilha completa, com filtros por usuário, tipo de ação, texto e período, e exportação em **CSV**.
 - **Log do agente:** as últimas linhas do `/var/log/f2b-mikrotik.log`.
+
+**Atualização automática:** o seletor "atualizar" no topo vale para a aba aberta, e cada aba lembra a sua escolha (ex.: log a cada 5 s, estatísticas a cada 5 min). **Título da aba do navegador:** fica `⚠️ f2b-mikrotik` quando há roteador fora do ar, falha atual ou agente parado, e `• f2b-mikrotik` quando há instabilidade recente. Ele é atualizado a cada minuto, mesmo com a página em segundo plano.
 
 ### Blacklist
 
@@ -160,6 +194,7 @@ Bloqueia IPs ou redes que o fail2ban não pegou, em todos os MikroTiks, em ~2 s.
 - **Validade:** cada inclusão pode ter validade de 1 hora, 6 horas, 1 dia, 7 dias, 30 dias ou 90 dias, ou ser **permanente**. Quando vence, o agente remove a entrada sozinho e registra na auditoria.
 - **Recusas:** o painel recusa entradas que estão na whitelist e redes maiores que /8.
 - **Rede da blacklist:** um IP banido pelo fail2ban que já está dentro de uma rede da blacklist não é duplicado no roteador.
+- **Importar reincidentes:** lista os IPs que o fail2ban (local ou das fontes) bloqueou pelo menos N vezes em D dias (padrão: 5 vezes em 30 dias), fora os que já estão na blacklist ou na whitelist. Depois da prévia, inclui todos de uma vez com a validade escolhida (padrão 90 dias), sem mexer no fail2ban.
 
 ### Whitelist
 
@@ -178,8 +213,9 @@ Tudo fica registrado com data e hora, usuário, IP de origem, ação, alvo e det
 | Usuários | `usuario.criado` / `alterado` / `removido` / `senha_redefinida`, `senha.alterada` / `falha` (com e-mail e forma de acesso) |
 | Configuração | `config.alterada` (valor antigo → novo; o token aparece como `********`) |
 | Roteadores | `roteador.criado` / `alterado` / `removido` / `limpeza_falhou` |
-| Listas | `blacklist.incluido` / `removido` / `expirado`, `whitelist.incluido` / `removido` |
-| Operação | `fail2ban.unban`, `retencao.iniciada` / `liberada` / `expirada`, `auditoria.exportada` |
+| Fontes | `fonte.criada` / `alterada` / `removida` / `chave_esquecida` |
+| Listas | `blacklist.incluido` (com `origem: reincidentes` na importação) / `removido` / `expirado`, `whitelist.incluido` / `removido` |
+| Operação | `fail2ban.unban` (com `ignorado_nas_fontes`), `retencao.iniciada` / `liberada` / `expirada`, `auditoria.exportada`, `bloqueios.exportados` |
 | Agente | `agente.bloqueio` / `liberacao` (por roteador), `agente.erro`, `agente.iniciado` / `encerrado` |
 | Sistema | `sistema.migracao`, `painel.iniciado` |
 
@@ -207,7 +243,7 @@ Só o que não pode ser alterado pela web:
 |---|---|
 | `[mikrotik]` | `address_list`, `comment_prefix` |
 | `[fail2ban]` | `client` (comando executado como root), `logfile` |
-| `[agent]` | `config_db`, `events_db`, `logfile`, `log_level`, `lockfile` |
+| `[agent]` | `config_db`, `events_db`, `logfile`, `log_level`, `lockfile`, `ssh_client`, `ssh_keygen`, `ssh_dir` |
 | `[web]` | `bind`, `port` (padrão 8088), `tls_cert`, `tls_key`, `public_url`, `google_client_id`, `google_client_secret`, `geo_file` e `password` (senha **inicial** do admin, usada só na primeira subida) |
 
 ## Observabilidade

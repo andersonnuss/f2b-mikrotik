@@ -27,6 +27,11 @@ log_level = INFO
 log_max_bytes = 10485760
 log_backups = 5
 lockfile = /run/f2b-mikrotik.lock
+; fontes externas (outros servidores com fail2ban, lidos por SSH): cliente OpenSSH e a pasta da
+; chave propria do agente (gerada na primeira vez) e do known_hosts dos servidores
+ssh_client = /usr/bin/ssh
+ssh_keygen = /usr/bin/ssh-keygen
+ssh_dir = /var/lib/f2b-mikrotik/ssh
 
 [web]
 ; painel web (f2b_web.py). Use 127.0.0.1 para aceitar so acessos locais.
