@@ -551,7 +551,9 @@ class Panel:
             if h["kind"] == "fonte" and not sources.get(h["key"], {}).get("enabled"):
                 continue
             if h["kind"] == "http" and not (http_sources.get(h["key"], {}).get("enabled")
-                                            or (h["key"] == "httplog:local" and self.agent.http_logs)):
+                                            or (h["key"] == "httplog:local" and self.agent.local_http_logs())):
+                continue
+            if h["kind"] == "ia" and not self.agent.settings.get("ai_enabled"):
                 continue
             if h["fails"]:
                 alerts.append(dict(h, level="bad"))
@@ -814,7 +816,7 @@ class Panel:
                 "authorized_keys": f2b_sources.authorized_keys_line(public_key) if public_key else None,
                 "authorized_keys_root": f2b_sources.authorized_keys_line(public_key, "root") if public_key else None,
                 "authorized_keys_http": f2b_http.authorized_keys_line(public_key) if public_key else None,
-                "http_logs": self.agent.http_logs,
+                "http_logs": self.agent.local_http_logs(),
                 "source_stale": self.agent.settings["source_stale"]}
 
     def _skip_source_holds(self, sid):
@@ -898,7 +900,7 @@ class Panel:
         settings = self.agent.settings
         health = {h["key"]: h for h in self.store.health()}
         servers = [{"name": self.agent.http_name, "kind": "arquivo", "host": "", "path": path, "enabled": True,
-                    "health": health.get("httplog:local")} for path in self.agent.http_logs]
+                    "health": health.get("httplog:local")} for path in self.agent.local_http_logs()]
         servers += [{"name": s["name"], "kind": "ssh", "host": s["host"], "path": s["path"], "enabled": s["enabled"],
                      "health": health.get("http:" + s["id"])} for s in self.agent.sources if s["kind"] == "http"]
         names = sorted({d["server"] for d in q("SELECT DISTINCT server FROM http_detections")} |
@@ -913,10 +915,84 @@ class Panel:
                        "blocked": len(blocks)},
             "detections": detections, "top_ips": top, "blocks": blocks, "servers": servers, "server_names": names,
             "proxy_suspects": sorted({r["ip"] for r in detections + top if r["proxy"] in ("cloudflare", "privado")}),
-            "limits": {k: settings[k] for k in ("http_probe_count", "http_errors_count", "http_errors_window",
-                                                "http_login_count", "http_login_window", "http_block_time",
-                                                "http_block_increment", "http_block_max", "http_retention_days")},
+            "ai": self.ai_info(since),
         }
+
+    # -- logs HTTP desta maquina: descobertos no nginx, extras e ignorados ----------------
+    def http_logs(self):
+        self.refresh()
+        s = self.agent.settings
+        return {"discover": bool(s["http_discover"]),
+                "discovery": self.store.get_meta_json("nginx_discovery", {}) or {},
+                "config_logs": self.agent.http_logs, "extras": s["http_extra_logs"], "skip": s["http_skip_logs"],
+                "effective": self.agent.local_http_logs(), "nginx": " ".join(self.agent.nginx_cmd)}
+
+    def http_logs_discover(self, who, ip):
+        disc = self.agent.discover_nginx()  # o painel tambem roda como root: le a configuracao na hora
+        self.store.audit(who, "http.descoberta", " ".join(self.agent.nginx_cmd),
+                         {"logs": len(disc["logs"]), "erro": disc["error"]} if disc["error"] else {"logs": len(disc["logs"])},
+                         ip)
+        self.refresh(force=True)
+        return self.http_logs()
+
+    def http_logs_save(self, data, who, ip):
+        extras = data.get("extras", self.agent.settings["http_extra_logs"])
+        if not isinstance(extras, list) or not all(isinstance(x, str) for x in extras):
+            raise ApiError(400, "lista de logs invalida")
+        bad = [x for x in extras if not f2b_http.extra_log_ok(x.strip())]
+        if bad:
+            raise ApiError(400, "so arquivos .log dentro de /var/log podem ser incluidos pelo painel: %s"
+                           % ", ".join(bad[:3]))
+        values = {"http_extra_logs": [x.strip() for x in extras]}
+        if "skip" in data:
+            values["http_skip_logs"] = data["skip"]
+        if "discover" in data:
+            values["http_discover"] = bool(data["discover"])
+        with self.write_lock:
+            diff = self.store.update_settings(values, who, ip)
+        self.refresh(force=True)
+        return dict(self.http_logs(), changed=sorted(diff))
+
+    # -- triagem por IA ---------------------------------------------------------------
+    def ai_info(self, since):
+        s = self.agent.settings
+        verdicts = self.store.ai_verdicts(since)
+        for v in verdicts:
+            v["country"] = self.country(v["ip"])
+        return {"enabled": bool(s["ai_enabled"]), "model": s["ai_model"], "interval": s["ai_interval"],
+                "last": self.store.get_meta_json("ai_last", None), "pending": bool(self.store.get_meta("ai_run_now")),
+                "verdicts": verdicts}
+
+    def ai_run(self, who, ip):
+        if not self.agent.settings.get("ai_enabled"):
+            raise ApiError(409, "a triagem por IA esta desligada (Configuracoes)")
+        self.store.set_meta("ai_run_now", str(int(time.time())))
+        self.store.audit(who, "ia.rodar", "", None, ip)
+        return {"ok": True}
+
+    def ai_decide(self, data, who, ip):
+        try:
+            vid = int(data.get("id"))
+        except (TypeError, ValueError):
+            raise ApiError(400, "sugestao invalida")
+        action = data.get("action")
+        if action not in ("bloquear", "descartar"):
+            raise ApiError(400, "acao invalida")
+        row = next((v for v in self.store.ai_verdicts(0, 100000) if v["id"] == vid), None)
+        if row is None:
+            raise ApiError(404, "sugestao nao encontrada")
+        if action == "bloquear":
+            entry = core.normalize_ip(row["ip"])
+            if entry is None or self.agent._whitelisted(entry) or f2b_http.proxy_kind(row["ip"]):
+                raise ApiError(409, "%s esta na whitelist ou e de proxy/rede privada: nao sera bloqueado" % row["ip"])
+        with self.write_lock:
+            self.store.ai_decide(vid, "bloqueado" if action == "bloquear" else "descartado", who, ip)
+            if action == "bloquear":
+                blk = self.store.http_block(row["ip"], "ia", row["server"] or "ia", self.agent.settings)
+                if self.agent.events is not None and blk:
+                    self.agent.record([(int(time.time()), "ban", row["ip"], "http:ia", row["server"] or "ia")])
+        self.refresh(force=True)
+        return {"ip": row["ip"], "action": action}
 
     def http_release(self, data, who, ip):
         try:
@@ -1035,7 +1111,10 @@ class Panel:
                 "whitelist": self.store.whitelist(),
                 "readonly": {"address_list": self.agent.list_name, "comment_prefix": self.agent.prefix,
                              "fail2ban_log": self.agent.f2b_log, "config_db": self.store.path,
-                             "events_db": self.agent.events_db}}
+                             "events_db": self.agent.events_db, "nginx": " ".join(self.agent.nginx_cmd),
+                             "claude": " ".join(self.agent.ai_cli), "ai_run_as": self.agent.ai_run_as or "(o proprio agente)",
+                             "ai_key": "arquivo %s" % self.agent.ai_key_file if self.agent.ai_key_file
+                             else "login do claude do usuario"}}
 
     def update_settings(self, data, who, ip):
         with self.write_lock:
@@ -1335,6 +1414,23 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, self.panel.http_overview(hours, first("rule")[:20], first("server")[:40],
                                                         first("text")[:80]))
 
+    def h_http_logs(self, _u, _q):
+        return self._json(200, self.panel.http_logs())
+
+    def h_http_logs_put(self, user, _q):
+        return self._json(200, _err(self.panel.http_logs_save, self._body(), user["username"], self.ip))
+
+    def h_http_discover(self, user, _q):
+        self._body()
+        return self._json(200, self.panel.http_logs_discover(user["username"], self.ip))
+
+    def h_ai_run(self, user, _q):
+        self._body()
+        return self._json(200, self.panel.ai_run(user["username"], self.ip))
+
+    def h_ai_decide(self, user, _q):
+        return self._json(200, _err(self.panel.ai_decide, self._body(), user["username"], self.ip))
+
     def h_http_release(self, user, _q):
         return self._json(200, self.panel.http_release(self._body(), user["username"], self.ip))
 
@@ -1487,6 +1583,11 @@ ROUTES = [
     ("POST", r"/api/blacklist/bulk", "operador", Handler.h_bl_bulk),
     ("GET", r"/api/http", "leitura", Handler.h_http),
     ("POST", r"/api/http/release", "operador", Handler.h_http_release),
+    ("GET", r"/api/http/logs", "admin", Handler.h_http_logs),
+    ("PUT", r"/api/http/logs", "admin", Handler.h_http_logs_put),
+    ("POST", r"/api/http/logs/discover", "admin", Handler.h_http_discover),
+    ("POST", r"/api/ai/run", "admin", Handler.h_ai_run),
+    ("POST", r"/api/ai/decide", "operador", Handler.h_ai_decide),
     ("GET", r"/api/sources", "admin", Handler.h_sources),
     ("POST", r"/api/sources", "admin", Handler.h_source_add),
     ("POST", r"/api/sources/test", "admin", Handler.h_source_test),

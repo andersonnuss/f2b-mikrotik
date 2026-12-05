@@ -93,14 +93,19 @@ O agente analisa os logs de acesso do nginx e detecta atividade maliciosa. Cada 
 | força bruta em login | 10 `POST` recusados (401/403/429), ou em `wp-login.php`/`xmlrpc.php`, em 5 min |
 | requisição malformada | 3 requisições inválidas em 5 min (status 400, método estranho, lixo binário) |
 
-Os limites ficam na própria aba (administrador). Cada IP gera no máximo uma detecção por regra a cada 10 min.
+A ação de cada regra e os limites ficam em **Configurações → Ataques web** (administrador). Cada IP gera no máximo uma detecção por regra a cada 10 min.
 
 **Comece em "alertar".** Deixe rodar alguns dias, confira as detecções e só então ligue "bloquear" nas regras sem falso positivo. Injeção e scanner costumam ser seguras; excesso de erros depende do site.
 
 **Nunca bloqueados automaticamente:** IPs da whitelist, redes privadas e as redes da **Cloudflare**. A detecção é registrada com o motivo, por exemplo "não bloqueado: cloudflare".
 
 ### Onde estão os logs
-- **Nesta máquina:** coloque o caminho em `[http] logs` no `config.ini` (ex.: `/var/log/nginx/access.log`; vários separados por vírgula) e reinicie o agente. O caminho fica no `config.ini`, e não no painel, porque o agente roda como root.
+- **Nesta máquina:** o agente lê a configuração do nginx (`nginx -T`, a cada 10 min) e acompanha sozinho cada `access_log` em arquivo com formato compatível (o `combined` ou um que comece igual, como o `main` padrão). Em **Configurações → Logs HTTP desta máquina** aparecem os logs encontrados, com o formato e a situação de cada um:
+  - **lendo**: o log está sendo acompanhado;
+  - **incompatível**: o motivo aparece ao lado (formato JSON, `syslog`, caminho com variável...);
+  - **arquivo não existe**: o log está na configuração, mas não há arquivo.
+
+  Ali dá para desmarcar um log, incluir outros (só arquivos `.log` dentro de `/var/log`, porque o agente lê como root) e pedir uma nova leitura da configuração. Logs fixos também podem ir em `[http] logs` no `config.ini`. As mudanças valem sem reiniciar o agente.
 - **Em outros servidores:** cadastre na aba **Fontes**, com o tipo **log do nginx**. O agente acompanha o log por SSH em tempo real (`tail -F`), reconecta sozinho e avisa nos alertas se a conexão cair. No servidor remoto, nada é instalado:
   1. Crie um usuário que só lê os logs: `sudo adduser --disabled-password --gecos "" f2blog` e `sudo usermod -aG adm f2blog`. O grupo `adm` lê `/var/log/nginx` no Debian/Ubuntu, e não precisa de sudo.
   2. Em `~f2blog/.ssh/authorized_keys`, cole a linha mostrada na aba Fontes. Ela prende a chave do agente ao `tail` do log:
@@ -110,6 +115,32 @@ Os limites ficam na própria aba (administrador). Cada IP gera no máximo uma de
   3. Ajuste a dona e as permissões da pasta (`chown -R f2blog:f2blog ~f2blog/.ssh`, `chmod 700` na pasta e `600` no arquivo) e use **Testar conexão** no cadastro. O teste mostra quantas linhas chegaram em 5 s e quantas estão no formato esperado.
 
 Formato do log: o `combined` (ou o `main`) padrão do nginx. Se o teste mostrar linhas fora do formato, confira o `log_format` do nginx.
+
+### Triagem por IA (Claude Code)
+
+As regras pegam o que é claramente ataque. O que fica no meio do caminho vai para a triagem por IA. São os IPs com requisições estranhas que **não** dispararam nenhuma regra: erros 4xx abaixo do limite, métodos incomuns, URLs longas ou com caracteres suspeitos.
+
+Periodicamente (padrão: a cada 15 min), o agente envia ao Claude, pelo `claude` CLI em modo não interativo, até 20 desses IPs, com até 12 requisições de cada (método, caminho, status e User-Agent). O Claude classifica cada IP como **malicioso**, **suspeito** ou **legítimo**, com a confiança e o motivo. As sugestões aparecem na aba **Ataques web**, e o operador clica em **Bloquear** (o IP vai para os MikroTiks como `http:ia`, pelo tempo das regras de ataque web) ou em **Descartar**.
+
+Segurança:
+- **A IA nunca bloqueia, libera nem põe na whitelist sozinha.** O texto do log (URL, User-Agent) é escrito pelo atacante e poderia tentar induzir o modelo. Por isso o resultado é só uma sugestão.
+- **O `claude` roda isolado:**
+  - sem nenhuma ferramenta (`--tools ""`) e sem MCP;
+  - sem gravar sessão;
+  - com resposta presa a um esquema JSON;
+  - com gasto máximo por rodada (`--max-budget-usd`);
+  - como um usuário comum (`[ai] run_as`), não como root.
+- **O que nunca é enviado:** IPs da whitelist, de redes privadas e da Cloudflare, e IPs que as regras já pegaram ou que já foram triados nas últimas 24 h.
+- **Dados saem do servidor:** os IPs e requisições enviados vão para a Anthropic. Avalie isso na sua política de privacidade (o IP é dado pessoal pela LGPD).
+
+Para ativar:
+1. Instale o Claude Code no servidor (veja https://code.claude.com/docs) e crie o usuário que vai rodá-lo: `sudo adduser --disabled-password --gecos "" f2b-ia`.
+2. Autentique de um destes jeitos:
+   - **chave de API (recomendado num servidor):** crie a chave no Console da Anthropic, grave-a em `/etc/f2b-mikrotik/anthropic.key` (`chmod 600`) e aponte `[ai] api_key_file` para ela. O `claude` roda em modo `--bare`;
+   - **login do Claude Code:** faça o login uma vez como o usuário `f2b-ia` (`sudo -iu f2b-ia claude`).
+3. No `config.ini`, confira `[ai] claude` (o caminho do `claude`, ex.: `/usr/local/bin/claude`) e `run_as = f2b-ia`, e reinicie o agente.
+4. Em **Configurações → Triagem por IA**, ligue a triagem e ajuste o intervalo, o número de IPs por rodada, o mínimo de requisições estranhas, o modelo (padrão `claude-opus-5-5`) e o gasto máximo por rodada.
+5. Use **Rodar agora** na aba Ataques web para testar. A linha de status mostra a última rodada: quantos IPs, quantos classificados e o custo. Se der erro (ex.: chave inválida), ele aparece ali e nos alertas da visão geral.
 
 ### Nginx atrás de proxy ou CDN (Cloudflare, balanceador)
 Nesse caso, o log grava o IP do **proxy**, e não o do visitante. Bloquear esse IP derrubaria o site para todo mundo. A aba Ataques web avisa quando vê IPs de proxy. Para o log gravar o IP real, use o módulo `real_ip` do nginx (no bloco `http`):
@@ -224,9 +255,9 @@ As credenciais ficam no `config.ini` e não no painel pelo mesmo motivo dos cami
   - a blacklist, com o formulário para incluir e o botão **Importar reincidentes**.
 - **Estatísticas:** bloqueios e desbloqueios por hora (24 h e 7 dias) ou por dia (30 dias, 90 dias e 1 ano), com filtro de país e de jail no gráfico. Também os IPs mais bloqueados, os bloqueios por país e por jail, e os últimos eventos.
 - **Roteadores:** cadastrar, editar, testar a conexão e excluir MikroTiks. Todos recebem os mesmos bloqueios.
-- **Ataques web:** detecções nos logs do nginx, ação de cada regra e limites, logs acompanhados, IPs bloqueados por ataque web (com o botão **Liberar**), os IPs com mais detecções e as últimas detecções, com filtros por período, regra, servidor e texto. Veja [Ataques web](#ataques-web-logs-do-nginx).
+- **Ataques web:** detecções nos logs do nginx, regras, sugestões da triagem por IA, logs acompanhados, IPs bloqueados por ataque web (com o botão **Liberar**), os IPs com mais detecções e as últimas detecções, com filtros por período, regra, servidor e texto. Veja [Ataques web](#ataques-web-logs-do-nginx).
 - **Fontes:** cadastrar, testar e excluir as [fontes externas](#fontes-externas-outros-servidores-com-fail2ban) e os logs do nginx de outros servidores, com a situação de cada um e as instruções de acesso.
-- **Configurações:** intervalos, validade da entrada no roteador, jails replicadas, IPv6, **retenção no MikroTik**, retenção do histórico e da auditoria, fonte do país (RIRs ou ipinfo) e token do ipinfo. Também a **whitelist**, com inclusão e remoção.
+- **Configurações:** intervalos, validade da entrada no roteador, jails replicadas, IPv6, **retenção no MikroTik**, retenção do histórico e da auditoria, fonte do país (RIRs ou ipinfo) e token do ipinfo, **ataques web** (ação de cada regra e limites) e **triagem por IA**. Também a **whitelist**, com inclusão e remoção, e os **logs HTTP desta máquina** (encontrados no nginx, ignorados e extras).
 - **Usuários:** cadastrar, editar (forma de acesso, e-mail, papel, nome, ativo, nova senha) e excluir usuários.
 - **Auditoria:** a trilha completa, com filtros por usuário, tipo de ação, texto e período, e exportação em **CSV**.
 - **Log do agente:** as últimas linhas do `/var/log/f2b-mikrotik.log`.
@@ -259,7 +290,8 @@ Tudo fica registrado com data e hora, usuário, IP de origem, ação, alvo e det
 | Configuração | `config.alterada` (valor antigo → novo; o token aparece como `********`) |
 | Roteadores | `roteador.criado` / `alterado` / `removido` / `limpeza_falhou` |
 | Fontes | `fonte.criada` / `alterada` / `removida` / `chave_esquecida` |
-| Ataques web | `http.bloqueio` (regra, servidor, reincidência), `http.liberado`, `http.expirado` |
+| Ataques web | `http.bloqueio` (regra, servidor, reincidência), `http.liberado`, `http.expirado`, `http.descoberta` |
+| Triagem por IA | `ia.triagem` (IPs enviados e maliciosos), `ia.rodar`, `ia.bloqueado`, `ia.descartado` |
 | Listas | `blacklist.incluido` (com `origem: reincidentes` na importação) / `removido` / `expirado`, `whitelist.incluido` / `removido` |
 | Operação | `fail2ban.unban` (com `ignorado_nas_fontes`), `retencao.iniciada` / `liberada` / `expirada`, `auditoria.exportada`, `bloqueios.exportados` |
 | Agente | `agente.bloqueio` / `liberacao` (por roteador), `agente.erro`, `agente.iniciado` / `encerrado` |
@@ -290,7 +322,8 @@ Só o que não pode ser alterado pela web:
 | `[mikrotik]` | `address_list`, `comment_prefix` |
 | `[fail2ban]` | `client` (comando executado como root), `logfile` |
 | `[agent]` | `config_db`, `events_db`, `logfile`, `log_level`, `lockfile`, `ssh_client`, `ssh_keygen`, `ssh_dir` |
-| `[http]` | `logs` (logs do nginx nesta máquina), `name` |
+| `[http]` | `logs` (logs fixos desta máquina), `name`, `nginx` (comando para ler a configuração) |
+| `[ai]` | `claude` (comando do Claude Code), `run_as` (usuário que o roda), `api_key_file` (chave de API) |
 | `[web]` | `bind`, `port` (padrão 8088), `tls_cert`, `tls_key`, `public_url`, `google_client_id`, `google_client_secret`, `geo_file` e `password` (senha **inicial** do admin, usada só na primeira subida) |
 
 ## Observabilidade

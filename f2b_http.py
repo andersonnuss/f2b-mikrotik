@@ -16,6 +16,7 @@ Os logs sao lidos de dois jeitos, sem nada a instalar:
 
 import collections
 import ipaddress
+import os
 import re
 import subprocess
 import threading
@@ -58,6 +59,9 @@ RULES = collections.OrderedDict([
     ("malformada", ("requisição malformada", "requisições inválidas: status 400, método estranho, lixo binário")),
 ])
 ACTIONS = ("desligada", "alertar", "bloquear")
+ODD_QUERY_RE = re.compile(r"""['"<>{}`;|\\]|%00|\.\.""")
+GRAY_MAX = 5000      # IPs guardados na zona cinzenta
+GRAY_TTL = 6 * 3600  # e por quanto tempo sem novas requisicoes estranhas
 COOLDOWN = 600  # uma deteccao por IP e regra a cada 10 min (as seguintes so somam)
 
 # redes da Cloudflare (o IP no log seria o do proxy, nunca o do atacante)
@@ -109,6 +113,8 @@ class Analyzer:
         self.cooldown = {}
         self.lines = self.parsed = 0
         self._last_prune = time.time()
+        # zona cinzenta: IPs com requisicoes estranhas que nenhuma regra pegou (para a triagem por IA)
+        self.gray = collections.OrderedDict()
 
     def action(self, rule):
         value = self.settings().get("http_rule_" + rule, "alertar")
@@ -157,6 +163,10 @@ class Analyzer:
                 n = self._count(hit["ip"], "malformada", now, 300)
                 if n >= 3:
                     found.append(("malformada", "%d requisições malformadas em 5 min" % n))
+            if found:
+                self.gray.pop(hit["ip"], None)  # as regras ja cuidam deste IP
+            elif self._odd(hit):
+                self._add_gray(server, hit, now)
             out = []
             for rule, reason in found:
                 key = (hit["ip"], rule)
@@ -171,6 +181,36 @@ class Analyzer:
                 self._prune(now)
             return out
 
+    @staticmethod
+    def _odd(hit):
+        """Requisicao estranha, mas abaixo das regras: erro, metodo incomum, URL longa ou com sinais."""
+        if hit["status"] >= 400 or hit["bad"] or hit["method"] not in ("GET", "HEAD", "POST"):
+            return True
+        path = hit["path"]
+        return len(path) > 300 or ("?" in path and bool(ODD_QUERY_RE.search(_decoded(path))))
+
+    def _add_gray(self, server, hit, now):
+        g = self.gray.pop(hit["ip"], None) or {"ip": hit["ip"], "server": server, "count": 0, "first": int(now),
+                                                "lines": collections.deque(maxlen=12), "statuses": collections.Counter()}
+        g["count"] += 1
+        g["last"] = int(now)
+        g["statuses"][hit["status"]] += 1
+        g["lines"].append({"method": hit["method"][:16], "path": hit["path"][:240], "status": hit["status"],
+                           "ua": hit["ua"][:160]})
+        self.gray[hit["ip"]] = g  # mais recente no fim
+        while len(self.gray) > GRAY_MAX:
+            self.gray.popitem(last=False)
+
+    def take_candidates(self, min_count=3, limit=20, exclude=()):
+        """Retira da zona cinzenta os IPs com mais requisicoes estranhas (para uma rodada da triagem)."""
+        with self.lock:
+            ranked = sorted((g for ip, g in self.gray.items() if g["count"] >= min_count and ip not in exclude),
+                            key=lambda g: -g["count"])[:limit]
+            for g in ranked:
+                del self.gray[g["ip"]]
+        return [dict(g, lines=list(g["lines"]), statuses={str(k): v for k, v in g["statuses"].items()})
+                for g in ranked]
+
     def _prune(self, now):
         self._last_prune = now
         for ip in [ip for ip, rules in self.windows.items()
@@ -178,6 +218,113 @@ class Analyzer:
             del self.windows[ip]
         for key in [k for k, t in self.cooldown.items() if now - t > COOLDOWN]:
             del self.cooldown[key]
+        for ip in [ip for ip, g in self.gray.items() if now - g["last"] > GRAY_TTL]:
+            del self.gray[ip]
+
+
+# -- descoberta dos logs de acesso na configuracao do nginx (nginx -T) -------------------------
+COMBINED = '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent'
+EXTRA_LOG_RE = re.compile(r"^/var/log/[A-Za-z0-9_.+-][A-Za-z0-9_./+-]*\.log$")
+
+
+def extra_log_ok(path):
+    """Log extra cadastrado pelo painel: so arquivos .log dentro de /var/log (o agente le como root)."""
+    return bool(EXTRA_LOG_RE.match(path or "")) and ".." not in path.split("/") and "//" not in path
+
+
+def _directives(text):
+    """Texto da configuracao -> [(arquivo, [palavras])], respeitando aspas e comentarios."""
+    out, current, words, word = [], "", [], None
+    quote = None
+    for raw in text.splitlines():
+        m = re.match(r"^# configuration file (.+):$", raw)
+        if m and quote is None:
+            current = m.group(1)
+            continue
+        line = raw + "\n"
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if quote:
+                if ch == "\\" and i + 1 < len(line):
+                    word += line[i + 1]
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+                else:
+                    word += ch
+            elif ch in "'\"":
+                quote, word = ch, word if word is not None else ""
+            elif ch == "#":
+                break  # comentario ate o fim da linha
+            elif ch.isspace() or ch in ";{}":
+                if word is not None:
+                    words.append(word)
+                    word = None
+                if ch in ";{}":
+                    if words:
+                        out.append((current, words))
+                    words = []
+            else:
+                word = (word or "") + ch
+            i += 1
+        if quote is None and word is not None:
+            words.append(word)
+            word = None
+    return out
+
+
+def parse_nginx_config(text):
+    """Saida do `nginx -T` -> [{path, format, compatible, file, reason}] dos access_log."""
+    formats = {"combined": COMBINED}
+    logs = []
+    for file, words in _directives(text):
+        if words[0] == "log_format" and len(words) >= 3:
+            rest = words[2:]
+            if rest and rest[0].startswith("escape="):
+                rest = rest[1:]
+            formats[words[1]] = "".join(rest)  # o nginx junta as partes do formato sem separador
+        elif words[0] == "access_log" and len(words) >= 2:
+            logs.append((file, words[1:]))
+    found = {}
+    for file, args in logs:
+        path = args[0]
+        fmt = args[1] if len(args) > 1 and "=" not in args[1] else "combined"
+        if path == "off":
+            continue
+        item = {"path": path, "format": fmt, "file": file, "compatible": True, "reason": ""}
+        if path.startswith("syslog:") or path.startswith("memory:"):
+            item.update(compatible=False, reason="envia para %s, não grava arquivo" % path.split(":")[0])
+        elif "$" in path:
+            item.update(compatible=False, reason="caminho com variável")
+        elif not path.startswith("/"):
+            item.update(compatible=False, reason="caminho relativo")
+        elif fmt not in formats:
+            item.update(compatible=False, reason="log_format %s não encontrado" % fmt)
+        elif not " ".join(formats[fmt].split()).startswith(COMBINED):
+            item.update(compatible=False, reason="log_format %s não começa como o combined" % fmt)
+        prev = found.get(path)
+        if prev is None or (item["compatible"] and not prev["compatible"]):
+            found[path] = item
+    return sorted(found.values(), key=lambda x: x["path"])
+
+
+def discover_nginx(cmd, timeout=20):
+    """Roda `nginx -T` e devolve {ok, error, logs, ts}."""
+    try:
+        p = subprocess.run(list(cmd) + ["-T"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "error": "nao foi possivel executar o nginx: %s" % e, "logs": [], "ts": int(time.time())}
+    if p.returncode != 0 or not p.stdout.strip():
+        err = (p.stderr or "").strip().splitlines()
+        return {"ok": False, "error": err[-1] if err else "nginx -T retornou %d" % p.returncode, "logs": [],
+                "ts": int(time.time())}
+    logs = parse_nginx_config(p.stdout)
+    for item in logs:
+        item["exists"] = os.path.exists(item["path"])
+    return {"ok": True, "error": "", "logs": logs, "ts": int(time.time())}
 
 
 def authorized_keys_line(public_key, path="/var/log/nginx/access.log"):

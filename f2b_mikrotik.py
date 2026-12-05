@@ -54,11 +54,12 @@ import sys
 import threading
 import time
 
+import f2b_ai
 import f2b_http
 import f2b_sources
 import f2b_store
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 log = logging.getLogger("f2b-mikrotik")
 
@@ -573,8 +574,13 @@ class Agent:
         self._source_next = {}  # proxima leitura de cada fonte (relogio monotonico)
         self._sources_changed = threading.Event()
         # ataques web: logs HTTP locais ([http] logs) e remotos (fontes do tipo http)
-        self.http_logs = [x.strip() for x in cfg["http"].get("logs", "").split(",") if x.strip()]
+        self.http_logs = [x.strip() for x in cfg["http"].get("logs", "").split(",") if x.strip()]  # do config.ini
         self.http_name = cfg["http"].get("name", "").strip() or "local"
+        self.nginx_cmd = shlex.split(cfg["http"].get("nginx", "").strip() or "nginx")
+        # triagem por IA: comando do claude, usuario comum para roda-lo e chave de API (opcional)
+        self.ai_cli = shlex.split(cfg["ai"].get("claude", "").strip() or "claude")
+        self.ai_run_as = cfg["ai"].get("run_as", "").strip()
+        self.ai_key_file = cfg["ai"].get("api_key_file", "").strip()
         self.analyzer = f2b_http.Analyzer(lambda: self.settings)
         self._http_threads = {}
         self.reload(force=True)
@@ -809,23 +815,127 @@ class Agent:
                 self._http_threads[sid] = (thread, src)
                 log.info("log HTTP [%s]: acompanhando %s:%s", src["name"], src["host"], src["path"])
 
+    def local_http_logs(self):
+        """Logs HTTP desta maquina: config.ini + descobertos no nginx (compativeis) + extras - ignorados."""
+        s = self.settings
+        logs = set(self.http_logs) | set(s.get("http_extra_logs") or [])
+        if s.get("http_discover"):
+            disc = self.store.get_meta_json("nginx_discovery", {}) or {}
+            logs |= {x["path"] for x in disc.get("logs", []) if x.get("compatible") and x.get("exists")}
+        return sorted(logs - set(s.get("http_skip_logs") or []))
+
+    def discover_nginx(self):
+        """Le a configuracao do nginx (nginx -T) e guarda os logs encontrados para o painel."""
+        disc = f2b_http.discover_nginx(self.nginx_cmd)
+        old = self.store.get_meta_json("nginx_discovery", {}) or {}
+        self.store.set_meta("nginx_discovery", json.dumps(disc))
+        if disc["ok"] and [x["path"] for x in disc["logs"]] != [x["path"] for x in old.get("logs", [])]:
+            log.info("nginx: %d log(s) de acesso na configuracao (%d compativeis)", len(disc["logs"]),
+                     sum(1 for x in disc["logs"] if x["compatible"]))
+        return disc
+
     def _watch_local_http(self):
-        """Thread: acompanha os logs HTTP locais ([http] logs)."""
-        watchers = [(path, LogWatcher(path, parse=lambda line: line or None, label=path)) for path in self.http_logs]
-        last_health = 0.0
+        """Thread: acompanha os logs HTTP desta maquina. A lista muda sem reiniciar: config.ini, os
+        descobertos no nginx (relidos a cada 10 min ou quando o painel pede) e os extras do painel."""
+        watchers = {}
+        last_health = next_discovery = 0.0
         while not self._stop:
-            for path, w in watchers:
+            try:
+                asked = self.store.get_meta("nginx_discover_now")
+                if self.settings.get("http_discover") and (time.monotonic() >= next_discovery or asked):
+                    next_discovery = time.monotonic() + 600
+                    if asked:
+                        self.store.set_meta("nginx_discover_now", "")
+                    self.discover_nginx()
+                wanted = set(self.local_http_logs())
+            except sqlite3.Error as e:
+                self._report_error("banco", "falha ao ler a lista de logs HTTP: %s" % e)
+                wanted = set(watchers)
+            for path in sorted(set(watchers) - wanted):
+                del watchers[path]
+                log.info("ataques web: deixou de acompanhar %s", path)
+            for path in sorted(wanted - set(watchers)):
+                watchers[path] = LogWatcher(path, parse=lambda line: line or None, label=path)
+                log.info("ataques web: acompanhando %s", path)
+            for path, w in list(watchers.items()):
                 for line in w.poll():
                     try:
                         self.on_http_line(self.http_name, line)
                     except Exception:
                         log.exception("erro inesperado ao analisar o log %s", path)
-            if time.monotonic() - last_health > 30:
+            if watchers and time.monotonic() - last_health > 30:
                 last_health = time.monotonic()
-                down = [path for path, w in watchers if w.fh is None]
+                down = [path for path, w in watchers.items() if w.fh is None]
                 self._health("httplog:local", "http", self.http_name,
                              ("nao foi possivel abrir %s" % ", ".join(down)) if down else None)
             time.sleep(1)
+
+    # -- triagem por IA ---------------------------------------------------------------
+    def ai_round(self):
+        """Uma rodada: IPs da zona cinzenta (que nenhuma regra pegou) -> claude -> sugestoes no painel."""
+        s = self.settings
+        since = int(time.time()) - 86400
+        exclude = {r["ip"] for r in self.store.query("SELECT DISTINCT ip FROM http_detections WHERE ts >= ?", (since,))}
+        exclude |= {r["ip"] for r in self.store.http_blocks_active()} | self.store.ai_recent_ips(since)
+        candidates = []
+        for c in self.analyzer.take_candidates(int(s["ai_min_requests"]), int(s["ai_max_ips"]) * 3, exclude):
+            entry = normalize_ip(c["ip"])
+            if entry is None or f2b_http.proxy_kind(c["ip"]) or self._whitelisted(entry):
+                continue  # nunca sugerimos bloquear proxy, rede privada ou whitelist
+            candidates.append(c)
+        candidates = candidates[:int(s["ai_max_ips"])]
+        info = {"ts": int(time.time()), "sent": len(candidates), "results": 0, "cost": None, "error": ""}
+        if candidates:
+            api_key = ""
+            if self.ai_key_file:
+                try:
+                    with open(self.ai_key_file, encoding="utf-8") as fh:
+                        api_key = fh.read().strip()
+                except OSError as e:
+                    raise f2b_ai.AiError("nao foi possivel ler [ai] api_key_file: %s" % e)
+            results, cost = f2b_ai.triage(self.ai_cli, s["ai_model"], s["ai_budget_usd"], candidates,
+                                          run_as=self.ai_run_as, api_key=api_key)
+            by_ip = {c["ip"]: c for c in candidates}
+            rows = [dict(r, server=by_ip[r["ip"]]["server"], sample=by_ip[r["ip"]]["lines"],
+                         requests=by_ip[r["ip"]]["count"]) for r in results]
+            self.store.ai_add(rows, s["ai_model"])
+            info.update(results=len(rows), cost=cost)
+            bad = [r for r in rows if r["verdict"] != "legitimo"]
+            log.info("triagem por IA: %d IP(s) enviados, %d malicioso(s), %d suspeito(s)%s", len(candidates),
+                     sum(1 for r in bad if r["verdict"] == "malicioso"), sum(1 for r in bad if r["verdict"] == "suspeito"),
+                     (" (US$ %.4f)" % cost) if isinstance(cost, (int, float)) else "")
+            self.audit("ia.triagem", "%d IP(s)" % len(candidates),
+                       {"maliciosos": [r["ip"] for r in bad if r["verdict"] == "malicioso"], "modelo": s["ai_model"]})
+        self.store.set_meta("ai_last", json.dumps(info))
+        return info
+
+    def _ai_loop(self):
+        """Thread: roda a triagem no intervalo configurado, ou na hora quando o painel pede."""
+        next_run = time.monotonic() + 60
+        while not self._stop:
+            time.sleep(5)
+            try:
+                if not self.settings.get("ai_enabled"):
+                    continue
+                asked = self.store.get_meta("ai_run_now")
+                if time.monotonic() < next_run and not asked:
+                    continue
+                next_run = time.monotonic() + int(self.settings["ai_interval"]) * 60
+                if asked:
+                    self.store.set_meta("ai_run_now", "")
+                try:
+                    self.ai_round()
+                    self._health("ia", "ia", "triagem por IA")
+                    self._clear_error("ia", "triagem por IA funcionando novamente")
+                except f2b_ai.AiError as e:
+                    self._health("ia", "ia", "triagem por IA", str(e))
+                    self._report_error("ia", "triagem por IA: %s" % e)
+                    self.store.set_meta("ai_last", json.dumps({"ts": int(time.time()), "sent": 0, "results": 0,
+                                                               "cost": None, "error": str(e)}))
+            except sqlite3.Error as e:
+                self._report_error("banco", "triagem por IA: falha no banco: %s" % e)
+            except Exception:
+                log.exception("erro inesperado na triagem por IA")
 
     def on_unban(self, key, jails, ts=None):
         """O fail2ban liberou um IP: mantem bloqueado no MikroTik pelo periodo de retencao."""
@@ -1132,9 +1242,15 @@ class Agent:
         if not self.routers:
             print("  nenhum roteador cadastrado: cadastre os MikroTiks no painel (aba Roteadores)")
             ok = False
-        for path in self.http_logs:
+        disc = f2b_http.discover_nginx(self.nginx_cmd)
+        print("nginx ... %s" % ("%d log(s) de acesso na configuracao" % len(disc["logs"]) if disc["ok"]
+                                else "nao lido (%s)" % disc["error"]))
+        for path in self.local_http_logs():
             print("log HTTP local %s ... %s" % (path, "OK" if os.access(path, os.R_OK) else "FALHOU: sem acesso"))
             ok = ok and os.access(path, os.R_OK)
+        if self.settings.get("ai_enabled"):
+            print("triagem por IA ... ligada, %s a cada %s min (%s)" % (
+                self.settings["ai_model"], self.settings["ai_interval"], " ".join(self.ai_cli)))
         for src in self.sources:
             print("fonte [%s] %s@%s:%s ..." % (src["name"], src["username"], src["host"], src["port"]), end=" ",
                   flush=True)
@@ -1223,9 +1339,8 @@ class Agent:
         watcher = LogWatcher(self.f2b_log) if self.f2b_log else None
         self.open_events(import_history=True)
         threading.Thread(target=self._poll_sources, daemon=True, name="fontes").start()
-        if self.http_logs:
-            threading.Thread(target=self._watch_local_http, daemon=True, name="http-local").start()
-            log.info("ataques web: acompanhando %s", ", ".join(self.http_logs))
+        threading.Thread(target=self._watch_local_http, daemon=True, name="http-local").start()
+        threading.Thread(target=self._ai_loop, daemon=True, name="ia").start()
         self._sync_http_sources()
         self.audit("agente.iniciado", __version__, {"roteadores": self.describe_routers()})
         bl_snapshot = self._blacklist_snapshot()
@@ -1329,7 +1444,8 @@ DEFAULTS = {
               "routers_file": "/etc/f2b-mikrotik/routers.json", "config_db": "/var/lib/f2b-mikrotik/config.db",
               "events_db": "/var/lib/f2b-mikrotik/events.db", "events_retention_days": "365",
               "ssh_client": "/usr/bin/ssh", "ssh_keygen": "/usr/bin/ssh-keygen", "ssh_dir": "/var/lib/f2b-mikrotik/ssh"},
-    "http": {"logs": "", "name": "local"},
+    "http": {"logs": "", "name": "local", "nginx": "nginx"},
+    "ai": {"claude": "claude", "run_as": "", "api_key_file": ""},
     "web": {"bind": "0.0.0.0", "port": "8088", "username": "admin", "password": "",
             "tls_cert": "", "tls_key": "", "geoip": "yes", "geo_file": "/var/lib/f2b-mikrotik/geo.tsv.gz",
             "geo_provider": "rir", "ipinfo_token": "", "geo_cache_days": "180","ipinfo_url": "",

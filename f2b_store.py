@@ -64,6 +64,17 @@ SETTINGS = {
     "http_block_increment": ("bool", True, None, None, "dobrar o bloqueio a cada reincidencia (em 30 dias)"),
     "http_block_max": ("duration", "30d", None, None, "bloqueio maximo com reincidencia"),
     "http_retention_days": ("int", 30, 1, 3650, "dias de deteccoes de ataques web guardadas"),
+    # logs HTTP desta maquina: descobertos no nginx (nginx -T), extras (so .log em /var/log) e ignorados
+    "http_discover": ("bool", True, None, None, "ler os logs encontrados na configuracao do nginx"),
+    "http_extra_logs": ("paths", [], None, None, "logs extras (arquivos .log em /var/log)"),
+    "http_skip_logs": ("paths", [], None, None, "logs descobertos que nao devem ser lidos"),
+    # triagem por IA (f2b_ai.py, claude CLI): so sugestoes, nunca bloqueia sozinha
+    "ai_enabled": ("bool", False, None, None, "triagem por IA ligada"),
+    "ai_interval": ("int", 15, 5, 1440, "triagem por IA a cada (minutos)"),
+    "ai_max_ips": ("int", 20, 1, 50, "IPs por rodada da triagem"),
+    "ai_min_requests": ("int", 3, 1, 100, "requisicoes estranhas para um IP entrar na triagem"),
+    "ai_model": ("token", "claude-opus-5-5", None, None, "modelo do claude (ex.: claude-opus-5-5, sonnet)"),
+    "ai_budget_usd": ("float", 0.5, 0.05, 20, "gasto maximo por rodada (US$)"),
 }
 HEALTH_WINDOW = 86400  # falhas recentes guardadas por roteador/fonte (para o alerta de instabilidade)
 SOURCE_KINDS = ("ssh", "http")  # ssh = fail2ban remoto; http = log do nginx remoto (f2b_http.py)
@@ -193,6 +204,12 @@ class ConfigStore:
                 action TEXT NOT NULL DEFAULT 'alertar');
             CREATE INDEX IF NOT EXISTS http_detections_ts ON http_detections (ts);
             CREATE INDEX IF NOT EXISTS http_detections_ip ON http_detections (ip);
+            CREATE TABLE IF NOT EXISTS ai_verdicts (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                ip TEXT NOT NULL, server TEXT NOT NULL DEFAULT '', verdict TEXT NOT NULL, confidence INTEGER NOT NULL,
+                reason TEXT NOT NULL DEFAULT '', sample TEXT NOT NULL DEFAULT '[]', requests INTEGER NOT NULL DEFAULT 0,
+                model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'sugestao', decided_by TEXT,
+                decided_at INTEGER);
+            CREATE INDEX IF NOT EXISTS ai_verdicts_ts ON ai_verdicts (ts);
             CREATE TABLE IF NOT EXISTS http_blocks (ip TEXT PRIMARY KEY, rule TEXT NOT NULL, server TEXT NOT NULL,
                 created_at INTEGER, last_at INTEGER, release_at INTEGER, cycles INTEGER NOT NULL DEFAULT 1,
                 ended INTEGER NOT NULL DEFAULT 0, released_by TEXT, released_at INTEGER);
@@ -227,6 +244,16 @@ class ConfigStore:
     def get_meta(self, key, default=None):
         rows = self.query("SELECT value FROM meta WHERE key = ?", (key,))
         return rows[0]["value"] if rows else default
+
+    def set_meta(self, key, value):
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, str(value)))
+
+    def get_meta_json(self, key, default=None):
+        try:
+            return json.loads(self.get_meta(key) or "null") or default
+        except ValueError:
+            return default
 
     # -- auditoria ------------------------------------------------------------------
     def audit(self, actor, action, target="", details=None, ip=""):
@@ -313,6 +340,15 @@ class ConfigStore:
             elif kind == "choice":
                 value = str(value)
                 if value not in lo:
+                    raise ValueError
+            elif kind == "paths":
+                items = value if isinstance(value, list) else [v for v in re.split(r"[,\s]+", str(value or ""))]
+                value = sorted({str(i).strip() for i in items if str(i).strip()})
+                if len(value) > 50 or not all(LOG_PATH_RE.match(v) and ".." not in v.split("/") for v in value):
+                    raise ValueError
+            elif kind == "token":
+                value = str(value or "").strip()
+                if not re.match(r"^[A-Za-z0-9._:-]{1,80}$", value):
                     raise ValueError
             else:
                 value = str(value or "").strip()
@@ -785,6 +821,41 @@ class ConfigStore:
                            (now(), r["ip"]))
             self.audit("agente", "http.expirado", r["ip"], {"regra": r["rule"], "reincidencia": r["cycles"]})
         return rows
+
+    # -- triagem por IA ---------------------------------------------------------------
+    def ai_add(self, rows, model):
+        """Grava os vereditos de uma rodada. rows: [{ip, server, verdict, confidence, reason, sample, requests}]"""
+        with self._tx() as db:
+            for r in rows:
+                db.execute("INSERT INTO ai_verdicts (ts, ip, server, verdict, confidence, reason, sample, requests, model) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (now(), r["ip"], r.get("server", ""), r["verdict"], r["confidence"], r.get("reason", ""),
+                            json.dumps(r.get("sample", []), ensure_ascii=False), r.get("requests", 0), model))
+
+    def ai_verdicts(self, since, limit=200):
+        rows = self.query("SELECT * FROM ai_verdicts WHERE ts >= ? ORDER BY id DESC LIMIT ?", (since, limit))
+        for r in rows:
+            try:
+                r["sample"] = json.loads(r["sample"])
+            except ValueError:
+                r["sample"] = []
+        return rows
+
+    def ai_recent_ips(self, since):
+        return {r["ip"] for r in self.query("SELECT DISTINCT ip FROM ai_verdicts WHERE ts >= ?", (since,))}
+
+    def ai_decide(self, vid, status, actor, ip=""):
+        """Operador decide uma sugestao: 'bloqueado' ou 'descartado'. Retorna a linha."""
+        with self._tx() as db:
+            row = db.execute("SELECT * FROM ai_verdicts WHERE id = ?", (vid,)).fetchone()
+            if row is None:
+                raise StoreError("sugestao nao encontrada", 404)
+            if row["status"] != "sugestao":
+                raise StoreError("esta sugestao ja foi decidida (%s)" % row["status"], 409)
+            db.execute("UPDATE ai_verdicts SET status=?, decided_by=?, decided_at=? WHERE id=?",
+                       (status, actor, now(), vid))
+        self.audit(actor, "ia." + status, row["ip"], {"veredito": row["verdict"], "confianca": row["confidence"]}, ip)
+        return dict(row)
 
     # -- usuarios -------------------------------------------------------------------
     def users(self):

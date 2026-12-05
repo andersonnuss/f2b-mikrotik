@@ -940,22 +940,13 @@ function renderHttp() {
     [`${d.servers.filter((x) => x.enabled && x.health && !x.health.fails).length}/${d.servers.filter((x) => x.enabled).length}`, "logs acompanhados em dia"],
   ].map(([v, l]) => `<div class="stat"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join("");
 
-  const admin = can("admin");
   $("#http-rules").innerHTML = "<thead><tr><th>regra</th><th>o que detecta</th><th>ação</th><th class=\"num\">detecções</th><th class=\"num\">IPs</th></tr></thead><tbody>"
     + d.rules.map((r) => {
       const [cls, label] = ACTION_VIEW[r.action] || ["", r.action];
-      const action = admin
-        ? `<select data-http-rule="${esc(r.name)}">${Object.keys(ACTION_VIEW).map((a) => `<option value="${a}" ${a === r.action ? "selected" : ""}>${a}</option>`).join("")}</select>`
-        : `<span class="st ${cls}">${esc(label)}</span>`;
-      return `<tr><td><strong>${esc(r.label)}</strong></td><td class="small muted">${esc(r.description)}</td><td>${action}</td>
-        <td class="num">${r.count}</td><td class="num">${r.ips}</td></tr>`;
+      return `<tr><td><strong>${esc(r.label)}</strong></td><td class="small muted">${esc(r.description)}</td>
+        <td><span class="st ${cls}">${esc(label)}</span></td><td class="num">${r.count}</td><td class="num">${r.ips}</td></tr>`;
     }).join("") + "</tbody>";
-  const lf = $("#http-limits");
-  Object.entries(d.limits).forEach(([k, v]) => {
-    const el = lf.elements.namedItem(k);
-    if (!el || document.activeElement === el) return;
-    if (el.type === "checkbox") el.checked = !!v; else el.value = v;
-  });
+  renderAi(d.ai);
 
   $("#http-servers").innerHTML = d.servers.length ? `<div class="table-wrap"><table class="table"><tbody>${d.servers.map((x) => {
     const h = x.health;
@@ -997,36 +988,52 @@ function renderHttp() {
 let httpTextTimer = null;
 $("#http-text").addEventListener("input", () => { clearTimeout(httpTextTimer); httpTextTimer = setTimeout(loadHttp, 400); });
 
-// acao de cada regra (administrador): grava na hora
-$("#http-rules").addEventListener("change", async (ev) => {
-  const sel = ev.target.closest("[data-http-rule]");
-  if (!sel) return;
-  const rule = httpData.rules.find((r) => r.name === sel.dataset.httpRule);
-  if (sel.value === "bloquear" && !confirm(`Bloquear automaticamente nos MikroTiks os IPs detectados por "${rule.label}"?\n\nConfira antes, nas últimas detecções, se não há falsos positivos.`)) {
-    sel.value = rule.action;
-    return;
-  }
+// triagem por IA: sugestoes que o operador bloqueia ou descarta
+const VERDICT_VIEW = { malicioso: "st-bad", suspeito: "st-warn", legitimo: "st-ok" };
+function renderAi(ai) {
+  const last = ai.last;
+  $("#ai-run").hidden = !can("admin") || !ai.enabled;
+  $("#ai-status").innerHTML = !ai.enabled
+    ? '<span class="muted">Desligada. Ligue em Configurações → Triagem por IA.</span>'
+    : `Ligada: <span class="mono">${esc(ai.model)}</span> a cada ${ai.interval} min.`
+      + (ai.pending ? " <strong>Rodada pedida: começa em alguns segundos.</strong>" : "")
+      + (last ? ` Última rodada ${fmtTs(last.ts)}: ${last.error ? `<span class="st st-bad">falhou</span> ${esc(last.error)}`
+        : `${last.sent} IP(s) enviados, ${last.results} classificados${typeof last.cost === "number" ? ` (US$ ${last.cost.toFixed(4)})` : ""}`}.` : " Nenhuma rodada ainda.");
+  $("#ai-verdicts").innerHTML = ai.verdicts.length
+    ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>veredito</th><th>motivo</th><th>requisições</th><th></th></tr></thead><tbody>"
+      + ai.verdicts.map((v) => `<tr><td class="nowrap small">${fmtTs(v.ts)}</td><td>${ipCell(v.ip, null)}<div class="muted small">${esc(v.server)}</div></td>
+        <td class="nowrap">${countryLabel(v.country)}</td>
+        <td class="nowrap"><span class="st ${VERDICT_VIEW[v.verdict] || ""}">${esc(v.verdict)}</span> <span class="muted small">${v.confidence}%</span></td>
+        <td class="small">${esc(v.reason)}</td>
+        <td class="small"><details><summary>${v.requests} estranha(s)</summary>${v.sample.map((x) => `<div class="mono small req">${esc(x.method)} ${esc(x.path.slice(0, 100))} → ${x.status}</div>`).join("")}</details></td>
+        <td><div class="actions">${v.status !== "sugestao" ? `<span class="st ${v.status === "bloqueado" ? "st-bad" : "st-muted"}">${esc(v.status)}</span>`
+          : (can("operador") && v.verdict !== "legitimo" ? `<button type="button" class="btn small" data-ai-act="bloquear" data-id="${v.id}">Bloquear</button>
+            <button type="button" class="btn small" data-ai-act="descartar" data-id="${v.id}">Descartar</button>` : "")}</div></td></tr>`).join("") + "</tbody>"
+    : '<tbody><tr><td class="empty">nenhuma sugestão no período</td></tr></tbody>';
+}
+
+$("#ai-verdicts").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("[data-ai-act]");
+  if (!btn) return;
+  const v = httpData.ai.verdicts.find((x) => String(x.id) === btn.dataset.id);
+  if (btn.dataset.aiAct === "bloquear" && !confirm(`Bloquear ${v.ip} nos MikroTiks (sugestão da IA: ${v.verdict}, ${v.confidence}%)?\n\nO bloqueio segue o tempo das regras de ataque web e pode ser liberado depois.`)) return;
+  btn.disabled = true;
   try {
-    await api("/api/settings", { method: "PUT", body: { values: { [`http_rule_${rule.name}`]: sel.value } } });
-    toast(`Regra "${rule.label}": ${sel.value}.`);
+    await api("/api/ai/decide", { method: "POST", body: { id: v.id, action: btn.dataset.aiAct } });
+    toast(btn.dataset.aiAct === "bloquear" ? `${v.ip} bloqueado. O agente está aplicando nos MikroTiks…` : "Sugestão descartada.");
     loadHttp();
+    if (btn.dataset.aiAct === "bloquear") refreshSoon();
   } catch (e) {
     toast(e.message, "bad");
-    sel.value = rule.action;
+    btn.disabled = false;
   }
 });
 
-$("#http-limits").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const values = {};
-  Object.keys(httpData.limits).forEach((k) => {
-    const el = ev.target.elements.namedItem(k);
-    if (el) values[k] = el.type === "checkbox" ? el.checked : el.value;
-  });
+$("#ai-run").addEventListener("click", async () => {
   try {
-    const r = await api("/api/settings", { method: "PUT", body: { values } });
-    toast(r.changed.length ? `Regras salvas: ${r.changed.join(", ")}.` : "Nada mudou.");
-    loadHttp();
+    await api("/api/ai/run", { method: "POST" });
+    toast("Rodada da triagem pedida. O agente roda em alguns segundos.");
+    setTimeout(loadHttp, 1500);
   } catch (e) {
     toast(e.message, "bad");
   }
@@ -1416,6 +1423,7 @@ async function loadSettings() {
     settingsData = await api("/api/settings");
     $("#settings-error").innerHTML = "";
     renderSettings();
+    loadHttpLogs();
   } catch (e) {
     $("#settings-error").innerHTML = `<div class="alert">${esc(e.message)}</div>`;
   }
@@ -1435,6 +1443,7 @@ function renderSettings() {
   $("#settings-readonly").innerHTML = [
     ["address-list no MikroTik", ro.address_list], ["prefixo dos comentários", ro.comment_prefix],
     ["log do fail2ban", ro.fail2ban_log], ["banco de configuração", ro.config_db], ["histórico de eventos", ro.events_db],
+    ["comando do nginx", ro.nginx], ["claude CLI", ro.claude], ["IA roda como", ro.ai_run_as], ["chave da IA", ro.ai_key],
   ].map(([k, val]) => `<dt>${esc(k)}</dt><dd class="mono small">${esc(val || "—")}</dd>`).join("");
   $("#wl-admin").innerHTML = settingsData.whitelist.length ? `<div class="bl-list">${settingsData.whitelist.map((w) => `
     <div class="bl-item">
@@ -1463,6 +1472,84 @@ sform.addEventListener("submit", async (ev) => {
     loadSettings();
   } catch (e) {
     toast(e.message, "bad");
+  }
+});
+
+// logs HTTP desta maquina: descobertos na configuracao do nginx, extras e ignorados
+let httpLogs = null;
+async function loadHttpLogs() {
+  try {
+    httpLogs = await api("/api/http/logs");
+    renderHttpLogs();
+  } catch (e) {
+    $("#httplogs-box").innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+  }
+}
+
+function renderHttpLogs() {
+  const d = httpLogs;
+  const disc = d.discovery || {};
+  const reading = new Set(d.effective);
+  $("#httplogs-discover").checked = d.discover;
+  const rows = [];
+  (disc.logs || []).forEach((x) => rows.push(`<tr><td class="mono small">${esc(x.path)}<div class="muted">${esc(x.file || "")}</div></td>
+    <td class="small">${esc(x.format)}</td>
+    <td class="small">${!x.compatible ? `<span class="st st-muted">incompatível</span> <span class="muted">${esc(x.reason)}</span>`
+      : !x.exists ? '<span class="st st-warn">arquivo não existe</span>'
+        : reading.has(x.path) ? '<span class="st st-ok">lendo</span>' : '<span class="st st-muted">ignorado</span>'}</td>
+    <td>${x.compatible && x.exists && d.discover ? `<label class="check-inline small"><input type="checkbox" data-skip="${esc(x.path)}" ${d.skip.includes(x.path) ? "" : "checked"}> ler</label>` : ""}</td></tr>`));
+  d.config_logs.forEach((x) => rows.push(`<tr><td class="mono small">${esc(x)}</td><td class="small">config.ini</td>
+    <td class="small">${reading.has(x) ? '<span class="st st-ok">lendo</span>' : '<span class="st st-muted">ignorado</span>'}</td><td></td></tr>`));
+  d.extras.forEach((x) => rows.push(`<tr><td class="mono small">${esc(x)}</td><td class="small">extra</td>
+    <td class="small">${reading.has(x) ? '<span class="st st-ok">lendo</span>' : '<span class="st st-muted">ignorado</span>'}</td>
+    <td><button type="button" class="btn small" data-extra-del="${esc(x)}">Remover</button></td></tr>`));
+  $("#httplogs-box").innerHTML = (disc.ts ? `<p class="muted small">Configuração do nginx lida ${fmtTs(disc.ts)}${disc.ok ? `: ${(disc.logs || []).length} log(s) de acesso.` : `: <span class="st st-bad">falhou</span> ${esc(disc.error)}`}</p>`
+    : '<p class="muted small">A configuração do nginx ainda não foi lida.</p>')
+    + (rows.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>log</th><th>formato / origem</th><th>situação</th><th></th></tr></thead><tbody>${rows.join("")}</tbody></table></div>`
+      : '<p class="muted small">Nenhum log HTTP nesta máquina.</p>');
+}
+
+async function saveHttpLogs(body, msg) {
+  try {
+    httpLogs = await api("/api/http/logs", { method: "PUT", body });
+    renderHttpLogs();
+    toast(msg);
+  } catch (e) {
+    toast(e.message, "bad");
+    loadHttpLogs();
+  }
+}
+
+$("#httplogs-discover").addEventListener("change", (ev) => saveHttpLogs({ discover: ev.target.checked },
+  ev.target.checked ? "O agente passa a ler os logs encontrados no nginx." : "Os logs do nginx deixam de ser lidos automaticamente."));
+$("#httplogs-box").addEventListener("change", (ev) => {
+  const cb = ev.target.closest("[data-skip]");
+  if (!cb) return;
+  const skip = new Set(httpLogs.skip);
+  if (cb.checked) skip.delete(cb.dataset.skip); else skip.add(cb.dataset.skip);
+  saveHttpLogs({ skip: [...skip] }, cb.checked ? `${cb.dataset.skip} volta a ser lido.` : `${cb.dataset.skip} deixa de ser lido.`);
+});
+$("#httplogs-box").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-extra-del]");
+  if (btn) saveHttpLogs({ extras: httpLogs.extras.filter((x) => x !== btn.dataset.extraDel) }, `${btn.dataset.extraDel} removido.`);
+});
+$("#httplogs-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const path = ev.target.elements.namedItem("path").value.trim();
+  saveHttpLogs({ extras: [...new Set([...httpLogs.extras, path])] }, `${path} incluído. O agente começa a ler em alguns segundos.`)
+    .then(() => ev.target.reset());
+});
+$("#httplogs-run").addEventListener("click", async (ev) => {
+  ev.target.disabled = true;
+  try {
+    httpLogs = await api("/api/http/logs/discover", { method: "POST" });
+    renderHttpLogs();
+    const disc = httpLogs.discovery;
+    toast(disc.ok ? `Configuração do nginx lida: ${disc.logs.length} log(s) de acesso.` : `Falhou: ${disc.error}`, disc.ok ? "ok" : "bad");
+  } catch (e) {
+    toast(e.message, "bad");
+  } finally {
+    ev.target.disabled = false;
   }
 });
 

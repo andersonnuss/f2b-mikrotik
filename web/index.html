@@ -194,31 +194,26 @@
       <div id="http-proxy"></div>
       <div class="stats" id="http-kpis"></div>
       <div class="card">
-          <h2>Regras <span class="muted small">(comece em "alertar" e ligue "bloquear" depois de conferir as detecções)</span></h2>
+          <h2>Regras</h2>
           <div class="table-wrap"><table class="table" id="http-rules"></table></div>
-          <form id="http-limits" class="form-grid limits-grid mt" autocomplete="off" data-role="admin">
-            <label>Sondagem: pedidos em 10 min<input name="http_probe_count" type="number" min="1" max="100"></label>
-            <label>Bloqueio automático por<input name="http_block_time" class="mono" placeholder="ex.: 24h"></label>
-            <label>Excesso de erros: respostas 4xx<input name="http_errors_count" type="number" min="5" max="10000"></label>
-            <label>… em quantos segundos<input name="http_errors_window" type="number" min="10" max="3600"></label>
-            <label>Força bruta: tentativas de login<input name="http_login_count" type="number" min="3" max="10000"></label>
-            <label>… em quantos segundos<input name="http_login_window" type="number" min="10" max="3600"></label>
-            <label>Bloqueio máximo (reincidentes)<input name="http_block_max" class="mono" placeholder="ex.: 30d"></label>
-            <label>Dias de detecções guardadas<input name="http_retention_days" type="number" min="1" max="3650"></label>
-            <label class="check-inline span-2"><input type="checkbox" name="http_block_increment"> dobrar o bloqueio a cada reincidência (em 30 dias)</label>
-            <div class="dialog-actions span-2"><span class="spacer"></span><button class="btn primary" type="submit">Salvar regras</button></div>
-          </form>
+          <p class="muted small" data-role="admin">A ação de cada regra, os limites e a triagem por IA ficam em <strong>Configurações → Ataques web</strong>.</p>
       </div>
       <div class="grid-2 mt">
           <div class="card">
             <h2>Logs acompanhados</h2>
             <div id="http-servers"></div>
-            <p class="muted small">Servidores remotos são cadastrados na aba <strong>Fontes</strong> (tipo "log do nginx"). Um log nesta máquina vai em <span class="mono">[http] logs</span> no config.ini.</p>
+            <p class="muted small">Os logs desta máquina vêm da configuração do nginx (Configurações → Logs HTTP). Servidores remotos são cadastrados na aba <strong>Fontes</strong> (tipo "log do nginx").</p>
           </div>
           <div class="card">
             <h2>Bloqueados agora por ataque web</h2>
             <div class="table-wrap"><table class="table" id="http-blocks"></table></div>
           </div>
+      </div>
+      <div class="card mt">
+        <div class="chart-head"><h2>Triagem por IA <span class="muted small">(sugestões: a IA não bloqueia sozinha)</span></h2>
+          <button class="btn small" type="button" id="ai-run" data-role="admin">Rodar agora</button></div>
+        <p class="small" id="ai-status"></p>
+        <div class="table-wrap"><table class="table" id="ai-verdicts"></table></div>
       </div>
       <div class="card mt"><h2>IPs com mais detecções</h2>
         <div class="table-wrap"><table class="table" id="http-top"></table></div></div>
@@ -279,6 +274,35 @@
           <div class="form-grid">
             <label class="span-2">Fonte sem resposta: os IPs dela deixam de valer depois de<input name="source_stale" class="mono" placeholder="vazio = nunca (ex.: 24h, 3d)"></label>
           </div>
+          <h2 class="mt">Ataques web <span class="muted small">(regras sobre os logs do nginx)</span></h2>
+          <p class="muted small">Comece em "alertar" e só ligue "bloquear" depois de conferir, na aba Ataques web, que a regra não tem falso positivo. Whitelist, redes privadas e Cloudflare nunca são bloqueadas automaticamente.</p>
+          <div class="form-grid">
+            <label>Sondagem de caminhos<select name="http_rule_sondagem"><option value="desligada">desligada</option><option value="alertar">alertar</option><option value="bloquear">bloquear</option></select></label>
+            <label>Injeção na URL<select name="http_rule_injecao"><option value="desligada">desligada</option><option value="alertar">alertar</option><option value="bloquear">bloquear</option></select></label>
+            <label>Scanner conhecido<select name="http_rule_scanner"><option value="desligada">desligada</option><option value="alertar">alertar</option><option value="bloquear">bloquear</option></select></label>
+            <label>Excesso de erros<select name="http_rule_erros"><option value="desligada">desligada</option><option value="alertar">alertar</option><option value="bloquear">bloquear</option></select></label>
+            <label>Força bruta em login<select name="http_rule_login"><option value="desligada">desligada</option><option value="alertar">alertar</option><option value="bloquear">bloquear</option></select></label>
+            <label>Requisição malformada<select name="http_rule_malformada"><option value="desligada">desligada</option><option value="alertar">alertar</option><option value="bloquear">bloquear</option></select></label>
+            <label>Sondagem: pedidos em 10 min<input name="http_probe_count" type="number" min="1" max="100"></label>
+            <label>Bloqueio automático por<input name="http_block_time" class="mono" placeholder="ex.: 24h"></label>
+            <label>Excesso de erros: respostas 4xx<input name="http_errors_count" type="number" min="5" max="10000"></label>
+            <label>… em quantos segundos<input name="http_errors_window" type="number" min="10" max="3600"></label>
+            <label>Força bruta: tentativas de login<input name="http_login_count" type="number" min="3" max="10000"></label>
+            <label>… em quantos segundos<input name="http_login_window" type="number" min="10" max="3600"></label>
+            <label>Bloqueio máximo (reincidentes)<input name="http_block_max" class="mono" placeholder="ex.: 30d"></label>
+            <label>Dias de detecções guardadas<input name="http_retention_days" type="number" min="1" max="3650"></label>
+            <label class="check-inline span-2"><input type="checkbox" name="http_block_increment"> dobrar o bloqueio a cada reincidência (em 30 dias)</label>
+          </div>
+          <h2 class="mt">Triagem por IA <span class="muted small">(claude CLI, só sugestões)</span></h2>
+          <p class="muted small">Periodicamente, os IPs com requisições estranhas que nenhuma regra pegou são enviados ao Claude (até 12 requisições de cada: caminho, status e User-Agent). Ele classifica cada um, e a sugestão aparece na aba Ataques web para o operador bloquear ou descartar. <strong>Esses dados saem do servidor</strong> e vão para a Anthropic.</p>
+          <div class="form-grid">
+            <label class="check-inline span-2"><input type="checkbox" name="ai_enabled"> ligar a triagem periódica por IA</label>
+            <label>A cada (minutos)<input name="ai_interval" type="number" min="5" max="1440"></label>
+            <label>IPs por rodada<input name="ai_max_ips" type="number" min="1" max="50"></label>
+            <label>Requisições estranhas para entrar<input name="ai_min_requests" type="number" min="1" max="100"></label>
+            <label>Gasto máximo por rodada (US$)<input name="ai_budget_usd" type="number" min="0.05" max="20" step="0.05"></label>
+            <label class="span-2">Modelo<input name="ai_model" class="mono" placeholder="claude-opus-5-5"></label>
+          </div>
           <h2 class="mt">Histórico e auditoria</h2>
           <div class="form-grid">
             <label>Dias de histórico de eventos<input name="events_retention_days" type="number" min="0" max="3650"></label>
@@ -306,6 +330,17 @@
               <button class="btn primary" type="submit">Incluir</button>
             </form>
             <div id="wl-admin"></div>
+          </div>
+          <div class="card mt">
+            <div class="chart-head"><h2>Logs HTTP desta máquina</h2>
+              <button class="btn small" type="button" id="httplogs-run">Ler a configuração do nginx</button></div>
+            <label class="check-inline small"><input type="checkbox" id="httplogs-discover"> ler automaticamente os logs encontrados na configuração do nginx</label>
+            <div id="httplogs-box" class="mt"></div>
+            <form id="httplogs-form" class="bl-form mt" autocomplete="off">
+              <input name="path" class="mono" placeholder="outro log (ex.: /var/log/app/access.log)" spellcheck="false" required>
+              <button class="btn primary" type="submit">Incluir</button>
+            </form>
+            <p class="muted small">Logs extras: só arquivos <span class="mono">.log</span> dentro de <span class="mono">/var/log</span>, no formato combined do nginx.</p>
           </div>
           <div class="card mt">
             <h2>Somente no servidor <span class="muted small">(config.ini, por segurança)</span></h2>

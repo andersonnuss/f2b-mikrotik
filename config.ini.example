@@ -34,12 +34,24 @@ ssh_keygen = /usr/bin/ssh-keygen
 ssh_dir = /var/lib/f2b-mikrotik/ssh
 
 [http]
-; ataques web: logs de acesso do nginx NESTA maquina, separados por virgula (vazio = nenhum).
+; ataques web: o agente le sozinho os logs de acesso da configuracao do nginx desta maquina
+; (nginx -T). No painel (Configuracoes -> Logs HTTP) da para desmarcar logs e incluir outros
+; (.log em /var/log). Aqui, logs adicionais fixos, separados por virgula (vazio = nenhum).
 ; Logs de outros servidores sao cadastrados no painel (aba Fontes, tipo "log do nginx").
-; Formato esperado: o "combined" (ou o "main") padrao do nginx.
 logs =
 ; nome deste servidor nas deteccoes
 name = local
+; comando do nginx usado para ler a configuracao (nginx -T)
+nginx = /usr/sbin/nginx
+
+[ai]
+; triagem por IA (Configuracoes -> Triagem por IA): comando do Claude Code
+claude = /usr/local/bin/claude
+; usuario comum que roda o claude (o agente roda como root). Vazio = o proprio agente (nao recomendado)
+run_as = f2b-ia
+; arquivo com a chave de API do Console da Anthropic (chmod 600). Com ele o claude roda em modo
+; --bare (sem hooks, MCP nem CLAUDE.md). Vazio = usa o login do claude do usuario de run_as.
+api_key_file =
 
 [web]
 ; painel web (f2b_web.py). Use 127.0.0.1 para aceitar so acessos locais.

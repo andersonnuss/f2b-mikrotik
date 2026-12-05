@@ -13,7 +13,7 @@ DATA=/var/lib/f2b-mikrotik
 install -d -m 755 "$DEST"
 # se o repositorio foi clonado direto em /opt/f2b-mikrotik, os arquivos ja estao no lugar
 if [ "$SRC" != "$DEST" ]; then
-    for f in f2b_mikrotik.py f2b_web.py f2b_geo.py f2b_store.py f2b_google.py f2b_sources.py f2b_http.py; do
+    for f in f2b_mikrotik.py f2b_web.py f2b_geo.py f2b_store.py f2b_google.py f2b_sources.py f2b_http.py f2b_ai.py; do
         install -m 755 "$SRC/$f" "$DEST/$f"
     done
     install -d -m 755 "$DEST/web"
