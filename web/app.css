@@ -325,3 +325,11 @@ pre.code { background: var(--surface-2); border: 1px solid var(--border); border
 dialog.wide { width: min(760px, calc(100vw - 32px)); }
 .toolbar input.num-input { width: 70px; min-width: 0; flex: none; }
 .repeat-result { max-height: 45vh; overflow: auto; }
+
+/* ataques web */
+#http-detections td.req { max-width: 380px; word-break: break-all; }
+#http-detections td.ua { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#http-rules select { font-size: 13px; }
+#http-limits.limits-grid { grid-template-columns: repeat(4, 1fr); }
+@media (max-width: 900px) { #http-limits.limits-grid { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 520px) { #http-limits.limits-grid { grid-template-columns: 1fr; } }

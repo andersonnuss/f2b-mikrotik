@@ -80,6 +80,50 @@ Como funciona:
 - **Histórico:** os bloqueios e desbloqueios de cada fonte entram nas estatísticas e nas contagens.
 - **Requisitos:** fail2ban 0.11.2 ou mais novo no servidor remoto, e o cliente OpenSSH (`openssh-client`) neste servidor.
 
+## Ataques web (logs do nginx)
+
+O agente analisa os logs de acesso do nginx e detecta atividade maliciosa. Cada detecção aparece na aba **Ataques web** com o IP, a regra, a requisição e o User-Agent. Por regra, você escolhe **alertar** (padrão) ou **bloquear**: o IP vai para os MikroTiks por um tempo (padrão 24 h), que dobra a cada reincidência em 30 dias, até o máximo (padrão 30 dias).
+
+| Regra | O que detecta |
+|---|---|
+| sondagem de caminhos | pedidos de arquivos e painéis sensíveis que **não existem** no site: `.env`, `.git`, `wp-login.php`, `phpmyadmin`, `vendor/phpunit`, `cgi-bin`... (2 em 10 min). Se o caminho existe e responde 200, não conta. |
+| injeção na URL | SQL injection, XSS, path traversal (inclusive com codificação dupla), Log4Shell, comandos (`;wget`, `\|sh`) |
+| scanner conhecido | User-Agent de `sqlmap`, `nikto`, `nuclei`, `masscan`, `zgrab`, `wpscan`, `gobuster`, `ffuf`... |
+| excesso de erros | 30 respostas 4xx em 60 s (varredura de diretórios) |
+| força bruta em login | 10 `POST` recusados (401/403/429), ou em `wp-login.php`/`xmlrpc.php`, em 5 min |
+| requisição malformada | 3 requisições inválidas em 5 min (status 400, método estranho, lixo binário) |
+
+Os limites ficam na própria aba (administrador). Cada IP gera no máximo uma detecção por regra a cada 10 min.
+
+**Comece em "alertar".** Deixe rodar alguns dias, confira as detecções e só então ligue "bloquear" nas regras sem falso positivo. Injeção e scanner costumam ser seguras; excesso de erros depende do site.
+
+**Nunca bloqueados automaticamente:** IPs da whitelist, redes privadas e as redes da **Cloudflare**. A detecção é registrada com o motivo, por exemplo "não bloqueado: cloudflare".
+
+### Onde estão os logs
+- **Nesta máquina:** coloque o caminho em `[http] logs` no `config.ini` (ex.: `/var/log/nginx/access.log`; vários separados por vírgula) e reinicie o agente. O caminho fica no `config.ini`, e não no painel, porque o agente roda como root.
+- **Em outros servidores:** cadastre na aba **Fontes**, com o tipo **log do nginx**. O agente acompanha o log por SSH em tempo real (`tail -F`), reconecta sozinho e avisa nos alertas se a conexão cair. No servidor remoto, nada é instalado:
+  1. Crie um usuário que só lê os logs: `sudo adduser --disabled-password --gecos "" f2blog` e `sudo usermod -aG adm f2blog`. O grupo `adm` lê `/var/log/nginx` no Debian/Ubuntu, e não precisa de sudo.
+  2. Em `~f2blog/.ssh/authorized_keys`, cole a linha mostrada na aba Fontes. Ela prende a chave do agente ao `tail` do log:
+     ```
+     command="tail -n 0 -F /var/log/nginx/access.log",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAA... f2b-mikrotik
+     ```
+  3. Ajuste a dona e as permissões da pasta (`chown -R f2blog:f2blog ~f2blog/.ssh`, `chmod 700` na pasta e `600` no arquivo) e use **Testar conexão** no cadastro. O teste mostra quantas linhas chegaram em 5 s e quantas estão no formato esperado.
+
+Formato do log: o `combined` (ou o `main`) padrão do nginx. Se o teste mostrar linhas fora do formato, confira o `log_format` do nginx.
+
+### Nginx atrás de proxy ou CDN (Cloudflare, balanceador)
+Nesse caso, o log grava o IP do **proxy**, e não o do visitante. Bloquear esse IP derrubaria o site para todo mundo. A aba Ataques web avisa quando vê IPs de proxy. Para o log gravar o IP real, use o módulo `real_ip` do nginx (no bloco `http`):
+```nginx
+# Cloudflare: lista completa em https://www.cloudflare.com/ips/
+set_real_ip_from 173.245.48.0/20;
+set_real_ip_from 103.21.244.0/22;
+# ... (as demais redes da lista)
+real_ip_header CF-Connecting-IP;
+```
+Com outro proxy, use `set_real_ip_from <IP do proxy>;` e `real_ip_header X-Forwarded-For;`. Depois, rode `nginx -t && systemctl reload nginx`.
+
+**Bloqueio na borda, com proxy:** com Cloudflare, o tráfego chega ao MikroTik vindo dos IPs da Cloudflare, e não do atacante. O bloqueio do IP real no MikroTik só vale para quem acessa o servidor diretamente. Para barrar o atacante que passa pela Cloudflare, o bloqueio precisa ser feito na própria Cloudflare.
+
 ## Instalação
 
 ### 1. MikroTik
@@ -180,7 +224,8 @@ As credenciais ficam no `config.ini` e não no painel pelo mesmo motivo dos cami
   - a blacklist, com o formulário para incluir e o botão **Importar reincidentes**.
 - **Estatísticas:** bloqueios e desbloqueios por hora (24 h e 7 dias) ou por dia (30 dias, 90 dias e 1 ano), com filtro de país e de jail no gráfico. Também os IPs mais bloqueados, os bloqueios por país e por jail, e os últimos eventos.
 - **Roteadores:** cadastrar, editar, testar a conexão e excluir MikroTiks. Todos recebem os mesmos bloqueios.
-- **Fontes:** cadastrar, testar e excluir as [fontes externas](#fontes-externas-outros-servidores-com-fail2ban), com a situação de cada uma e as instruções de acesso.
+- **Ataques web:** detecções nos logs do nginx, ação de cada regra e limites, logs acompanhados, IPs bloqueados por ataque web (com o botão **Liberar**), os IPs com mais detecções e as últimas detecções, com filtros por período, regra, servidor e texto. Veja [Ataques web](#ataques-web-logs-do-nginx).
+- **Fontes:** cadastrar, testar e excluir as [fontes externas](#fontes-externas-outros-servidores-com-fail2ban) e os logs do nginx de outros servidores, com a situação de cada um e as instruções de acesso.
 - **Configurações:** intervalos, validade da entrada no roteador, jails replicadas, IPv6, **retenção no MikroTik**, retenção do histórico e da auditoria, fonte do país (RIRs ou ipinfo) e token do ipinfo. Também a **whitelist**, com inclusão e remoção.
 - **Usuários:** cadastrar, editar (forma de acesso, e-mail, papel, nome, ativo, nova senha) e excluir usuários.
 - **Auditoria:** a trilha completa, com filtros por usuário, tipo de ação, texto e período, e exportação em **CSV**.
@@ -214,6 +259,7 @@ Tudo fica registrado com data e hora, usuário, IP de origem, ação, alvo e det
 | Configuração | `config.alterada` (valor antigo → novo; o token aparece como `********`) |
 | Roteadores | `roteador.criado` / `alterado` / `removido` / `limpeza_falhou` |
 | Fontes | `fonte.criada` / `alterada` / `removida` / `chave_esquecida` |
+| Ataques web | `http.bloqueio` (regra, servidor, reincidência), `http.liberado`, `http.expirado` |
 | Listas | `blacklist.incluido` (com `origem: reincidentes` na importação) / `removido` / `expirado`, `whitelist.incluido` / `removido` |
 | Operação | `fail2ban.unban` (com `ignorado_nas_fontes`), `retencao.iniciada` / `liberada` / `expirada`, `auditoria.exportada`, `bloqueios.exportados` |
 | Agente | `agente.bloqueio` / `liberacao` (por roteador), `agente.erro`, `agente.iniciado` / `encerrado` |
@@ -244,6 +290,7 @@ Só o que não pode ser alterado pela web:
 | `[mikrotik]` | `address_list`, `comment_prefix` |
 | `[fail2ban]` | `client` (comando executado como root), `logfile` |
 | `[agent]` | `config_db`, `events_db`, `logfile`, `log_level`, `lockfile`, `ssh_client`, `ssh_keygen`, `ssh_dir` |
+| `[http]` | `logs` (logs do nginx nesta máquina), `name` |
 | `[web]` | `bind`, `port` (padrão 8088), `tls_cert`, `tls_key`, `public_url`, `google_client_id`, `google_client_secret`, `geo_file` e `password` (senha **inicial** do admin, usada só na primeira subida) |
 
 ## Observabilidade

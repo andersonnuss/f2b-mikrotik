@@ -18,6 +18,8 @@ Funcionamento
     a falha de um nao atrapalha os outros.
   * Fontes externas: outros servidores com fail2ban, lidos por SSH (f2b_sources.py). Se uma
     fonte nao responder, vale a ultima lista boa dela.
+  * Ataques web: analisa os logs de acesso do nginx, locais ou remotos por SSH (f2b_http.py), e
+    alerta ou bloqueia por um tempo os IPs com atividade maliciosa, conforme a regra.
 
 Fala com o roteador pela API do RouterOS (porta 8728, ou 8729 com SSL), implementada
 aqui mesmo: nenhuma dependencia externa, apenas Python 3.6+.
@@ -52,10 +54,11 @@ import sys
 import threading
 import time
 
+import f2b_http
 import f2b_sources
 import f2b_store
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 log = logging.getLogger("f2b-mikrotik")
 
@@ -360,8 +363,10 @@ def import_fail2ban_history(store, logfile):
 class LogWatcher:
     """Acompanha o log do fail2ban (como tail -F), sobrevivendo a rotacao/truncamento."""
 
-    def __init__(self, path):
+    def __init__(self, path, parse=None, label="do fail2ban"):
         self.path = path
+        self.parse = parse or parse_event_line
+        self.label = label
         self.fh = None
         self.ino = None
         self.partial = ""
@@ -374,8 +379,8 @@ class LogWatcher:
             fh = open(self.path, "r", encoding="utf-8", errors="replace")
         except OSError as e:
             if not self.warned:
-                log.warning("nao foi possivel abrir o log do fail2ban (%s); seguindo apenas com "
-                            "a sincronizacao periodica", e)
+                log.warning("nao foi possivel abrir o log %s (%s)%s", self.label, e,
+                            "; seguindo apenas com a sincronizacao periodica" if self.parse is parse_event_line else "")
                 self.warned = True
             return False
         if not self.opened_once:
@@ -402,17 +407,17 @@ class LogWatcher:
         except OSError:
             st = None
         if st is None or st.st_ino != self.ino:
-            log.debug("log do fail2ban rotacionado, reabrindo")
+            log.debug("log %s rotacionado, reabrindo", self.label)
             self.fh.close()
             self.fh, self.partial = None, ""
             if st is not None and self._open():
                 lines += self._read()
         elif st.st_size < self.fh.tell():
-            log.debug("log do fail2ban truncado, relendo do inicio")
+            log.debug("log %s truncado, relendo do inicio", self.label)
             self.fh.seek(0)
             self.partial = ""
             lines += self._read()
-        return [ev for ev in map(parse_event_line, lines) if ev]
+        return [ev for ev in map(self.parse, lines) if ev]
 
 
 # --------------------------------------------------------------------------- #
@@ -558,6 +563,7 @@ class Agent:
                 log.warning("[web] password estava vazio: o usuario admin foi criado com senha aleatoria. "
                             "Defina uma com: f2b_mikrotik.py --reset-password admin")
         self._data_version = None
+        self._force_reload = False
         self._config_sig = None
         self._hold_prev = None
         self._unban_seen = set()
@@ -566,26 +572,34 @@ class Agent:
         self._sources_sig = None
         self._source_next = {}  # proxima leitura de cada fonte (relogio monotonico)
         self._sources_changed = threading.Event()
+        # ataques web: logs HTTP locais ([http] logs) e remotos (fontes do tipo http)
+        self.http_logs = [x.strip() for x in cfg["http"].get("logs", "").split(",") if x.strip()]
+        self.http_name = cfg["http"].get("name", "").strip() or "local"
+        self.analyzer = f2b_http.Analyzer(lambda: self.settings)
+        self._http_threads = {}
         self.reload(force=True)
 
     # -- configuracao do banco ------------------------------------------------------
     def reload(self, force=False):
-        """Rele a configuracao do banco quando o painel a altera. Retorna True se algo relevante mudou."""
+        """Rele a configuracao do banco quando o painel a altera. Retorna True se algo relevante mudou.
+
+        Toda gravacao de outro processo (o painel) conta como mudanca: liberar uma retencao ou um
+        bloqueio por ataque web, ou desbanir um IP de fonte, muda o estado sem mudar a configuracao.
+        A configuracao em si so e reaplicada (e registrada no log) quando ela muda."""
         version = self.store.data_version()
-        if not force and version == self._data_version:
+        if not force and not self._force_reload and version == self._data_version:
             return False
+        other_wrote = self._data_version is not None and version != self._data_version
         self._data_version = version
+        self._force_reload = False
         settings = self.store.settings()
         routers = self.store.routers()
         whitelist = [r["entry"] for r in self.store.whitelist()]
         blacklist = [(r["entry"], r["expires_at"]) for r in self.store.blacklist()]
-        holds = [(r["ip"], r["release_at"]) for r in self.store.holds_active()]  # liberacao manual no painel
         sources = self.store.sources()
-        ignores = sorted(self.store.source_ignores())  # desbanido no painel
-        sig = json.dumps([settings, routers, whitelist, blacklist, holds, sources, ignores], sort_keys=True,
-                         default=str)
+        sig = json.dumps([settings, routers, whitelist, blacklist, sources], sort_keys=True, default=str)
         if sig == self._config_sig:
-            return False
+            return other_wrote
         first = self._config_sig is None
         self._config_sig = sig
         self.settings = settings
@@ -719,6 +733,100 @@ class Agent:
                 result[str(ip)] = (ip, {HOLD_TAG})
         return result
 
+    def _http_blocks(self):
+        """IPs bloqueados por ataque web: {chave: (ip, {"http:regra"})}."""
+        result = {}
+        for row in self.store.http_blocks_active():
+            ip = normalize_ip(row["ip"])
+            if ip is not None and not self._whitelisted(ip) and ip.version in self.families:
+                result[str(ip)] = (ip, {"http:" + row["rule"]})
+        return result
+
+    def _extra(self):
+        """Retencoes no MikroTik e bloqueios por ataque web (o que vale alem do fail2ban e da blacklist)."""
+        extra = {k: (ip, set(tags)) for k, (ip, tags) in self._holds().items()}
+        for key, (ip, tags) in self._http_blocks().items():
+            extra.setdefault(key, (ip, set()))[1].update(tags)
+        return extra
+
+    # -- ataques web ------------------------------------------------------------------
+    def on_http_line(self, server, line):
+        for det in self.analyzer.feed(server, line):
+            self.on_detection(det)
+
+    def on_detection(self, det):
+        """Uma regra disparou: registra e, se a regra manda bloquear, bloqueia nos MikroTiks."""
+        entry = normalize_ip(det["ip"])
+        why_not = f2b_http.proxy_kind(det["ip"])
+        if why_not is None and (entry is None or self._whitelisted(entry)):
+            why_not = "whitelist"
+        if why_not is None and entry.version not in self.families:
+            why_not = "IPv6 desativado"
+        if det["action"] == "bloquear" and why_not:
+            det["action"] = "alertar"
+            det["reason"] += " (não bloqueado: %s)" % why_not
+        try:
+            self.store.http_detection_add(det)
+        except sqlite3.Error as e:
+            self._report_error("banco", "falha ao gravar a deteccao de ataque web: %s" % e)
+            return
+        log.info("ATAQUE WEB [%s] %s: %s - %s %s -> %s (%s)", det["server"], det["ip"], det["rule"], det["method"],
+                 det["path"][:120], det["status"], det["reason"])
+        if det["action"] != "bloquear" or self.dry_run:
+            return
+        try:
+            blk = self.store.http_block(str(entry), det["rule"], det["server"], self.settings, det["ts"])
+        except sqlite3.Error as e:
+            self._report_error("banco", "falha ao registrar o bloqueio de %s: %s" % (det["ip"], e))
+            return
+        if blk:
+            log.info("BLOQUEADO por ataque web: %s ate %s (%s, reincidencia %d)", blk["ip"],
+                     time.strftime("%Y-%m-%d %H:%M", time.localtime(blk["release_at"])), det["rule"], blk["cycles"])
+            self.record([(det["ts"], "ban", blk["ip"], "http:" + det["rule"], det["server"])])
+            self._sources_changed.set()
+
+    def _http_state(self, src, error):
+        key = "http:" + src["id"]
+        self._health(key, "http", src["name"], error)
+        if error:
+            self._report_error(key, "falha ao ler o log HTTP [%s] %s:%s: %s"
+                               % (src["name"], src["host"], src["path"], error))
+        else:
+            self._clear_error(key, "log HTTP [%s] conectado" % src["name"])
+
+    def _sync_http_sources(self):
+        """Uma conexao SSH (tail -F) por fonte de log HTTP ativa; reinicia a que mudou."""
+        wanted = {s["id"]: s for s in self.sources if s["kind"] == "http" and s["enabled"]}
+        for sid, (thread, src) in list(self._http_threads.items()):
+            if wanted.get(sid) != src:
+                thread.stop()
+                del self._http_threads[sid]
+        for sid, src in wanted.items():
+            if sid not in self._http_threads:
+                thread = f2b_http.RemoteLog(self.ssh, src, lambda s, line: self.on_http_line(s["name"], line),
+                                            lambda err, s=src: self._http_state(s, err))
+                thread.start()
+                self._http_threads[sid] = (thread, src)
+                log.info("log HTTP [%s]: acompanhando %s:%s", src["name"], src["host"], src["path"])
+
+    def _watch_local_http(self):
+        """Thread: acompanha os logs HTTP locais ([http] logs)."""
+        watchers = [(path, LogWatcher(path, parse=lambda line: line or None, label=path)) for path in self.http_logs]
+        last_health = 0.0
+        while not self._stop:
+            for path, w in watchers:
+                for line in w.poll():
+                    try:
+                        self.on_http_line(self.http_name, line)
+                    except Exception:
+                        log.exception("erro inesperado ao analisar o log %s", path)
+            if time.monotonic() - last_health > 30:
+                last_health = time.monotonic()
+                down = [path for path, w in watchers if w.fh is None]
+                self._health("httplog:local", "http", self.http_name,
+                             ("nao foi possivel abrir %s" % ", ".join(down)) if down else None)
+            time.sleep(1)
+
     def on_unban(self, key, jails, ts=None):
         """O fail2ban liberou um IP: mantem bloqueado no MikroTik pelo periodo de retencao."""
         if not f2b_store.parse_duration(self.settings["router_hold"]):
@@ -761,7 +869,7 @@ class Agent:
             banned = self._from_fail2ban()
         except Fail2banError as e:
             self._health("fail2ban", "fail2ban", "fail2ban local", str(e))
-            holds = self._holds()
+            holds = self._extra()
             if not blacklist and not holds and not remote:
                 raise
             self._report_error("fontes", "fail2ban indisponivel; aplicando apenas fontes externas, blacklist e "
@@ -774,7 +882,7 @@ class Agent:
             else:
                 banned[key] = (ip, set(jails))
         self._detect_unbans(banned)  # antes de ler as retencoes: um IP recem-liberado nao sai do roteador
-        return self._merge(banned, blacklist, self._holds()), True
+        return self._merge(banned, blacklist, self._extra()), True
 
     def _live_snapshots(self):
         """Ultima lista boa de cada fonte ativa, sem as que passaram do prazo sem responder."""
@@ -784,7 +892,8 @@ class Agent:
         out = []
         for src in self.sources:
             snap = snaps.get(src["id"])
-            if src["enabled"] and snap is not None and not (stale and now - snap["fetched_at"] > stale):
+            if src["enabled"] and src["kind"] == "ssh" and snap is not None \
+                    and not (stale and now - snap["fetched_at"] > stale):
                 out.append((src, snap))
         return out
 
@@ -858,7 +967,7 @@ class Agent:
         """Thread: le cada fonte externa no intervalo dela (o SSH nao trava a sincronizacao)."""
         while not self._stop:
             for src in list(self.sources):
-                if not src["enabled"] or time.monotonic() < self._source_next.get(src["id"], 0):
+                if not src["enabled"] or src["kind"] != "ssh" or time.monotonic() < self._source_next.get(src["id"], 0):
                     continue
                 self._source_next[src["id"]] = time.monotonic() + src["interval"]
                 try:
@@ -1023,11 +1132,21 @@ class Agent:
         if not self.routers:
             print("  nenhum roteador cadastrado: cadastre os MikroTiks no painel (aba Roteadores)")
             ok = False
+        for path in self.http_logs:
+            print("log HTTP local %s ... %s" % (path, "OK" if os.access(path, os.R_OK) else "FALHOU: sem acesso"))
+            ok = ok and os.access(path, os.R_OK)
         for src in self.sources:
             print("fonte [%s] %s@%s:%s ..." % (src["name"], src["username"], src["host"], src["port"]), end=" ",
                   flush=True)
             if not src["enabled"]:
                 print("desabilitada")
+                continue
+            if src["kind"] == "http":
+                t = f2b_http.sample(self.ssh, src, seconds=3)
+                print(("OK - log %s, %d linha(s) em 3 s%s" % (src["path"], t["lines"],
+                                                             (" (%s)" % t["warning"]) if t["warning"] else ""))
+                      if t["ok"] else "FALHOU: %s" % t["error"])
+                ok = ok and t["ok"]
                 continue
             try:
                 per_jail = self.ssh.fetch(src)
@@ -1042,7 +1161,7 @@ class Agent:
             if ok:
                 for key, (ip, jails) in self._from_sources().items():
                     banned.setdefault(key, (ip, set()))[1].update(jails)
-                desired = self._merge(banned, blacklist, self._holds())
+                desired = self._merge(banned, blacklist, self._extra())
         except Fail2banError as e:
             print("FALHOU: %s" % e)
             ok = False
@@ -1104,6 +1223,10 @@ class Agent:
         watcher = LogWatcher(self.f2b_log) if self.f2b_log else None
         self.open_events(import_history=True)
         threading.Thread(target=self._poll_sources, daemon=True, name="fontes").start()
+        if self.http_logs:
+            threading.Thread(target=self._watch_local_http, daemon=True, name="http-local").start()
+            log.info("ataques web: acompanhando %s", ", ".join(self.http_logs))
+        self._sync_http_sources()
         self.audit("agente.iniciado", __version__, {"roteadores": self.describe_routers()})
         bl_snapshot = self._blacklist_snapshot()
         f2b_snapshot = None  # so usado sem log do fail2ban: eventos deduzidos entre sincronizacoes
@@ -1135,20 +1258,26 @@ class Agent:
                     for row in self.store.expire_holds():
                         log.info("retencao de %s no MikroTik terminou", row["ip"])
                         changed = True
+                    for row in self.store.expire_http_blocks():
+                        log.info("bloqueio por ataque web de %s terminou", row["ip"])
+                        self.record([(int(time.time()), "unban", row["ip"], "http:" + row["rule"], row["server"])])
+                        changed = True
                     if not f2b_store.parse_duration(self.settings["router_hold"]):
                         for ip_ in self.store.end_active_holds("agente", reason="retencao desligada"):
                             log.info("retencao de %s encerrada: retencao desligada", ip_)
                     if now >= next_purge:
                         next_purge = now + 3600
                         self.store.audit_purge(int(self.settings["audit_retention_days"]))
+                        self.store.http_purge(int(self.settings["http_retention_days"]))
                         if self.events is not None and self.events_retention > 0:
                             self.events.purge(self.events_retention)
                 except sqlite3.Error as e:
                     self._report_error("banco", "falha ao acessar %s: %s" % (self.store.path, e))
-                self._data_version = None  # forca reler (as remocoes acima sao deste mesmo processo)
+                self._force_reload = True  # forca reler (as remocoes acima sao deste mesmo processo)
             try:
                 if self.reload():
                     changed = True
+                    self._sync_http_sources()
                     snapshot = self._blacklist_snapshot()
                     self._record_diff(bl_snapshot, snapshot, "bl-add", "bl-del", BLACKLIST_TAG)
                     bl_snapshot = snapshot
@@ -1176,6 +1305,8 @@ class Agent:
                     f2b_snapshot = self._last_f2b
 
             time.sleep(0.5)
+        for thread, _src in self._http_threads.values():
+            thread.stop()
         self.audit("agente.encerrado", __version__)
         log.info("agente finalizado")
 
@@ -1198,6 +1329,7 @@ DEFAULTS = {
               "routers_file": "/etc/f2b-mikrotik/routers.json", "config_db": "/var/lib/f2b-mikrotik/config.db",
               "events_db": "/var/lib/f2b-mikrotik/events.db", "events_retention_days": "365",
               "ssh_client": "/usr/bin/ssh", "ssh_keygen": "/usr/bin/ssh-keygen", "ssh_dir": "/var/lib/f2b-mikrotik/ssh"},
+    "http": {"logs": "", "name": "local"},
     "web": {"bind": "0.0.0.0", "port": "8088", "username": "admin", "password": "",
             "tls_cert": "", "tls_key": "", "geoip": "yes", "geo_file": "/var/lib/f2b-mikrotik/geo.tsv.gz",
             "geo_provider": "rir", "ipinfo_token": "", "geo_cache_days": "180","ipinfo_url": "",
@@ -1296,7 +1428,7 @@ def main():
     elif args.once:
         agent.open_events()
         for src in agent.sources:  # sem a thread das fontes: le cada uma agora
-            if src["enabled"]:
+            if src["enabled"] and src["kind"] == "ssh":
                 agent.poll_source(src)
         sys.exit(0 if agent.safe_sync("cron") else 1)
     else:

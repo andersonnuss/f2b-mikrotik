@@ -44,6 +44,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import f2b_geo  # noqa: E402
 import f2b_google  # noqa: E402
+import f2b_http  # noqa: E402
 import f2b_mikrotik as core  # noqa: E402
 import f2b_sources  # noqa: E402
 import f2b_store  # noqa: E402
@@ -417,7 +418,7 @@ class Panel:
             items.append(dict(row, ignored=self._skip_reason(entry)))
         bl = {"ok": True, "error": None, "entries": sorted(blacklist, key=sort_key),
               "items": sorted(items, key=lambda i: sort_key(i["entry"]))}
-        return f2b, bl, per_jail, blacklist, a._merge(banned, blacklist, a._holds()), replicated
+        return f2b, bl, per_jail, blacklist, a._merge(banned, blacklist, a._extra()), replicated
 
     def holds(self):
         """Retencoes ativas no MikroTik, por IP (vazio se a retencao estiver desligada)."""
@@ -466,7 +467,8 @@ class Panel:
         bl_networks = [e for e, _ in blacklist.values() if core.is_network(e)]
 
         holds = self.holds()
-        keys = set(desired) | set(f2b_ips) | set(holds)
+        http_blocks = {r["ip"]: r for r in self.store.http_blocks_active()}
+        keys = set(desired) | set(f2b_ips) | set(holds) | set(http_blocks)
         for r in routers:
             keys.update(row["key"] for row in r["rows"])
         counts = self.block_counts()
@@ -475,9 +477,13 @@ class Panel:
             jails = sorted(f2b_ips.get(key, ()))
             entry = core.normalize_ip(key)
             hold = holds.get(key)
+            web = http_blocks.get(key)
             geo = self.country_info(entry) if entry is not None else {}  # so le o cache do ipinfo
             item = {"key": key, "jails": jails, "blacklist": key in blacklist, "expected": key in desired,
-                    "sources": jails + (["blacklist"] if key in blacklist else []) + (["retencao"] if hold else []),
+                    "sources": jails + (["blacklist"] if key in blacklist else []) + (["retencao"] if hold else [])
+                    + (["http:" + web["rule"]] if web else []),
+                    "http": {"rule": web["rule"], "server": web["server"], "release_at": web["release_at"],
+                             "cycles": web["cycles"]} if web else None,
                     "hold": {"release_at": hold["release_at"], "cycles": hold["cycles"], "jails": hold["jails"]}
                     if hold else None, "note": "",
                     "whitelisted": entry is not None and a._whitelisted(entry), "routers": {},
@@ -527,19 +533,25 @@ class Panel:
                 "whitelist": [str(n) for n in a.whitelist], "desired_count": len(desired),
                 "holds_count": len(holds), "router_hold": a.settings["router_hold"],
                 "routers": routers, "entries": entries, "agent_service": service_state("f2b-mikrotik"),
-                "alerts": self.health_alerts(), "meta": self.meta()}
+                "alerts": self.health_alerts(), "meta": self.meta(),
+                "http_detections_24h": self.store.query("SELECT COUNT(*) AS n FROM http_detections WHERE ts >= ?",
+                                                        (int(time.time()) - 86400,))[0]["n"]}
 
     # -- saude: alertas de roteadores, fontes e fail2ban (gravados pelo agente) -------------
     def health_alerts(self):
         """Problemas atuais (bad) e instabilidade recente (warn), sem consultar os roteadores."""
         self.refresh()
         routers = {r["id"]: r for r in self.agent.routers}
-        sources = {"fonte:" + s["id"]: s for s in self.agent.sources}
+        sources = {"fonte:" + s["id"]: s for s in self.agent.sources if s["kind"] == "ssh"}
+        http_sources = {"http:" + s["id"]: s for s in self.agent.sources if s["kind"] == "http"}
         alerts = []
         for h in self.store.health():
             if h["kind"] == "roteador" and not routers.get(h["key"], {}).get("enabled"):
                 continue  # roteador excluido ou desabilitado
             if h["kind"] == "fonte" and not sources.get(h["key"], {}).get("enabled"):
+                continue
+            if h["kind"] == "http" and not (http_sources.get(h["key"], {}).get("enabled")
+                                            or (h["key"] == "httplog:local" and self.agent.http_logs)):
                 continue
             if h["fails"]:
                 alerts.append(dict(h, level="bad"))
@@ -573,6 +585,10 @@ class Panel:
                   "desired": [], "routers": [], "country_info": self.country_info(target),
                   "history": self.history(target), "meta": self.meta(), "hold": None}
         if not core.is_network(target):
+            web = next((r for r in self.store.http_blocks_active() if r["ip"] == str(target)), None)
+            result["http"] = {"block": web, "detections": self.store.query(
+                "SELECT ts, rule, server, method, path, status, action FROM http_detections WHERE ip = ? "
+                "ORDER BY id DESC LIMIT 10", (str(target),))}
             hold = self.holds().get(str(target))
             if hold:
                 result["hold"] = {"release_at": hold["release_at"], "cycles": hold["cycles"], "jails": hold["jails"],
@@ -781,6 +797,11 @@ class Panel:
         stale = f2b_store.parse_duration(self.agent.settings["source_stale"])
         out = []
         for src in self.store.sources():
+            if src["kind"] == "http":
+                out.append(dict(src, fetched_at=None, stale=False, jail_counts={}, ip_count=0,
+                                health=health.get("http:" + src["id"]),
+                                host_keys=self.agent.ssh.host_fingerprints(src["host"], src["port"])))
+                continue
             snap = snaps.get(src["id"])
             jails = snap["jails"] if snap else {}
             out.append(dict(src, fetched_at=snap["fetched_at"] if snap else None,
@@ -792,11 +813,13 @@ class Panel:
         return {"sources": out, "public_key": public_key, "key_error": key_error,
                 "authorized_keys": f2b_sources.authorized_keys_line(public_key) if public_key else None,
                 "authorized_keys_root": f2b_sources.authorized_keys_line(public_key, "root") if public_key else None,
+                "authorized_keys_http": f2b_http.authorized_keys_line(public_key) if public_key else None,
+                "http_logs": self.agent.http_logs,
                 "source_stale": self.agent.settings["source_stale"]}
 
     def _skip_source_holds(self, sid):
         """Fonte excluida ou desligada: os IPs dela saem dos roteadores sem retencao."""
-        snap = self.store.source_snapshots().get(sid)
+        snap = self.store.source_snapshots().get(sid)  # fontes de log HTTP nao tem lista
         for ip_ in {i for v in (snap["jails"].values() if snap else []) for i in v}:
             self.store.hold_skip(ip_)
 
@@ -828,15 +851,82 @@ class Panel:
         current = self.store.get_source(data["id"]) if data.get("id") else None
         src = self.store.validate_source(dict(data, name=data.get("name") or (current or {}).get("name") or "teste"),
                                          current) if (current is None or len(data) > 1) else current
+        if src["kind"] == "http":
+            out = f2b_http.sample(self.agent.ssh, src)
+            out["kind"] = "http"
+            out["host_keys"] = self.agent.ssh.host_fingerprints(src["host"], src["port"])
+            return out
         try:
             per_jail = self.agent.ssh.fetch(src)
         except f2b_sources.SourceError as e:
-            return {"ok": False, "error": str(e), "host_keys": self.agent.ssh.host_fingerprints(src["host"], src["port"])}
+            return {"ok": False, "kind": "ssh", "error": str(e),
+                    "host_keys": self.agent.ssh.host_fingerprints(src["host"], src["port"])}
         wanted = set(core.parse_list(src["jails"]))
-        return {"ok": True, "jails": {j: len(v) for j, v in sorted(per_jail.items())},
+        return {"ok": True, "kind": "ssh", "jails": {j: len(v) for j, v in sorted(per_jail.items())},
                 "replicated": sorted(j for j in per_jail if not wanted or j in wanted),
                 "total": len({i for v in per_jail.values() for i in v}),
                 "host_keys": self.agent.ssh.host_fingerprints(src["host"], src["port"])}
+
+    def http_overview(self, hours=24, rule="", server="", text=""):
+        """Deteccoes de ataques web, regras, bloqueios ativos e os logs acompanhados."""
+        self.refresh()
+        since = int(time.time()) - hours * 3600
+        where, args = "ts >= ?", [since]
+        if rule:
+            where += " AND rule = ?"
+            args.append(rule)
+        if server:
+            where += " AND server = ?"
+            args.append(server)
+        if text:
+            where += " AND (ip LIKE ? OR path LIKE ? OR ua LIKE ?)"
+            args += ["%" + text + "%"] * 3
+        q = self.store.query
+        detections = q("SELECT * FROM http_detections WHERE %s ORDER BY id DESC LIMIT 300" % where, tuple(args))
+        top = q("SELECT ip, COUNT(*) AS n, GROUP_CONCAT(DISTINCT rule) AS rules, GROUP_CONCAT(DISTINCT server) AS servers,"
+                " MAX(ts) AS last FROM http_detections WHERE %s GROUP BY ip ORDER BY n DESC, last DESC LIMIT 20" % where,
+                tuple(args))
+        by_rule = {r["rule"]: r for r in q("SELECT rule, COUNT(*) AS n, COUNT(DISTINCT ip) AS ips FROM http_detections "
+                                           "WHERE ts >= ? GROUP BY rule", (since,))}
+        blocks = self.store.http_blocks_active()
+        blocked = {b["ip"] for b in blocks}
+        for row in detections + top + blocks:
+            row["country"] = self.country(row["ip"])
+            row["proxy"] = f2b_http.proxy_kind(row["ip"])
+        for row in top:
+            row["blocked"] = row["ip"] in blocked
+        settings = self.agent.settings
+        health = {h["key"]: h for h in self.store.health()}
+        servers = [{"name": self.agent.http_name, "kind": "arquivo", "host": "", "path": path, "enabled": True,
+                    "health": health.get("httplog:local")} for path in self.agent.http_logs]
+        servers += [{"name": s["name"], "kind": "ssh", "host": s["host"], "path": s["path"], "enabled": s["enabled"],
+                     "health": health.get("http:" + s["id"])} for s in self.agent.sources if s["kind"] == "http"]
+        names = sorted({d["server"] for d in q("SELECT DISTINCT server FROM http_detections")} |
+                       {x["name"] for x in servers})
+        return {
+            "hours": hours,
+            "rules": [{"name": k, "label": label, "description": desc, "action": settings["http_rule_" + k],
+                       "count": by_rule.get(k, {}).get("n", 0), "ips": by_rule.get(k, {}).get("ips", 0)}
+                      for k, (label, desc) in f2b_http.RULES.items()],
+            "totals": {"detections": sum(r["n"] for r in by_rule.values()),
+                       "ips": q("SELECT COUNT(DISTINCT ip) AS n FROM http_detections WHERE ts >= ?", (since,))[0]["n"],
+                       "blocked": len(blocks)},
+            "detections": detections, "top_ips": top, "blocks": blocks, "servers": servers, "server_names": names,
+            "proxy_suspects": sorted({r["ip"] for r in detections + top if r["proxy"] in ("cloudflare", "privado")}),
+            "limits": {k: settings[k] for k in ("http_probe_count", "http_errors_count", "http_errors_window",
+                                                "http_login_count", "http_login_window", "http_block_time",
+                                                "http_block_increment", "http_block_max", "http_retention_days")},
+        }
+
+    def http_release(self, data, who, ip):
+        try:
+            target = ipaddress.ip_address(str(data.get("ip", "")).strip())
+        except ValueError:
+            raise ApiError(400, "informe um IP valido")
+        if not self.store.http_release(str(target), who, ip, "liberado no painel"):
+            raise ApiError(404, "%s nao esta bloqueado por ataque web" % target)
+        self.refresh(force=True)
+        return {"ip": str(target)}
 
     def forget_source_host(self, sid, who, ip):
         src = self.store.get_source(sid)
@@ -1235,6 +1325,19 @@ class Handler(BaseHTTPRequestHandler):
     def h_bl_bulk(self, user, _q):
         return self._json(200, _err(self.panel.blacklist_bulk, self._body(), user["username"], self.ip))
 
+    def h_http(self, _u, q):
+        def first(k, default=""):
+            return (q.get(k, [default])[0] or default).strip()
+        try:
+            hours = max(1, min(int(first("hours", "24")), 24 * 31))
+        except ValueError:
+            hours = 24
+        return self._json(200, self.panel.http_overview(hours, first("rule")[:20], first("server")[:40],
+                                                        first("text")[:80]))
+
+    def h_http_release(self, user, _q):
+        return self._json(200, self.panel.http_release(self._body(), user["username"], self.ip))
+
     def h_sources(self, _u, _q):
         return self._json(200, self.panel.sources_info())
 
@@ -1382,6 +1485,8 @@ ROUTES = [
     ("POST", r"/api/entries/exported", "leitura", Handler.h_exported),
     ("GET", r"/api/repeat-offenders", "operador", Handler.h_repeat),
     ("POST", r"/api/blacklist/bulk", "operador", Handler.h_bl_bulk),
+    ("GET", r"/api/http", "leitura", Handler.h_http),
+    ("POST", r"/api/http/release", "operador", Handler.h_http_release),
     ("GET", r"/api/sources", "admin", Handler.h_sources),
     ("POST", r"/api/sources", "admin", Handler.h_source_add),
     ("POST", r"/api/sources/test", "admin", Handler.h_source_test),

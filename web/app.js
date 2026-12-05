@@ -117,6 +117,7 @@ function showTab(name) {
   if (name === "log") loadLog();
   if (name === "stats") loadStats();
   if (name === "sources") loadSources();
+  if (name === "http") loadHttp();
   if (name === "settings") loadSettings();
   if (name === "users") loadUsers();
   if (name === "audit") loadAudit();
@@ -228,6 +229,7 @@ function renderOverview() {
   sel.value = current;
   if (sel.value !== current) sel.value = "";
   agentService = o.agent_service;
+  $("#count-http").textContent = o.http_detections_24h || "";
   renderAlerts(o.alerts);
   renderChips();
 }
@@ -236,7 +238,8 @@ function renderOverview() {
 // saude: alertas de roteadores, fontes e fail2ban, e o titulo da aba do navegador
 // ---------------------------------------------------------------------------
 function alertText(a) {
-  const what = a.kind === "roteador" ? `MikroTik ${a.name}` : (a.kind === "fonte" ? `Fonte ${a.name}` : "fail2ban deste servidor");
+  const what = { roteador: `MikroTik ${a.name}`, fonte: `Fonte ${a.name}`, http: `Log HTTP ${a.name}` }[a.kind]
+    || "fail2ban deste servidor";
   if (a.stale) return [`${what}: lista expirada`, `sem resposta desde ${fmtTs(a.last_ok)}; os IPs dela deixaram de valer`];
   if (a.level === "bad") {
     return [`${what} com falha`, `${a.fails} tentativa(s) seguida(s) sem sucesso${a.last_ok ? ` · último sucesso ${fmtTs(a.last_ok)}` : ""}`];
@@ -341,6 +344,7 @@ function renderEntries() {
     if (source === "blacklist" && !e.blacklist) return false;
     if (source === "router" && e.sources.length) return false;
     if (source === "hold" && !e.hold) return false;
+    if (source === "http" && !e.http) return false;
     if (onlyDiff && !Object.values(e.routers).some((s) => s === "faltando" || s === "a remover")) return false;
     if (filter && !(e.key.toLowerCase().includes(filter) || e.sources.join(" ").toLowerCase().includes(filter)
       || `${e.asn} ${e.as_name}`.toLowerCase().includes(filter))) return false;
@@ -372,7 +376,8 @@ function renderEntries() {
       <td class="num" title="${e.last_block ? `último bloqueio: ${fmtTs(e.last_block)}` : "sem registro no histórico"}">${e.blocks || '<span class="muted">0</span>'}</td>
       <td class="nowrap small">${e.last_block ? fmtDateTime(e.last_block) : '<span class="muted" title="sem registro no histórico">—</span>'}</td>
       <td>${e.jails.map((j) => `<span class="pill">${esc(j)}</span>`).join(" ")}
-        ${e.hold ? `<span class="pill warn" title="o fail2ban já liberou; o MikroTik mantém o bloqueio (reincidência ${e.hold.cycles}, jail ${esc(e.hold.jails)})">retido até ${fmtTs(e.hold.release_at)}</span>` : ""}</td>
+        ${e.hold ? `<span class="pill warn" title="o fail2ban já liberou; o MikroTik mantém o bloqueio (reincidência ${e.hold.cycles}, jail ${esc(e.hold.jails)})">retido até ${fmtTs(e.hold.release_at)}</span>` : ""}
+        ${e.http ? `<span class="pill bad" title="ataque web detectado em ${esc(e.http.server)} (reincidência ${e.http.cycles})">http:${esc(e.http.rule)} até ${fmtTs(e.http.release_at)}</span>` : ""}</td>
       <td>${e.blacklist ? '<span class="pill info">sim</span>' : ""}</td>
       ${routers.map((r) => `<td class="center">${stateBadge(e.routers[r.id])}</td>`).join("")}
       <td><div class="actions">${rowActions(e)}</div></td>
@@ -386,6 +391,7 @@ function rowActions(e) {
   const out = [];
   if (e.jails.length) out.push(`<button type="button" class="btn small" data-act="unban" data-ip="${esc(e.key)}">Desbanir</button>`);
   else if (e.hold) out.push(`<button type="button" class="btn small" data-act="release" data-ip="${esc(e.key)}">Liberar no MikroTik</button>`);
+  if (e.http) out.push(`<button type="button" class="btn small" data-act="http-release" data-ip="${esc(e.key)}">Liberar ataque web</button>`);
   if (e.blacklist) out.push(`<button type="button" class="btn small" data-act="bl-del" data-entry="${esc(e.key)}">Tirar da blacklist</button>`);
   else if (!e.whitelisted) out.push(`<button type="button" class="btn small" data-act="bl-add" data-entry="${esc(e.key)}">+ Blacklist</button>`);
   return out.join("");
@@ -442,6 +448,14 @@ O fail2ban já tinha liberado este IP; o agente o remove dos roteadores em cerca
   refreshSoon();
 }
 
+async function doHttpRelease(ip) {
+  if (!confirm(`Liberar ${ip}, bloqueado por ataque web?\n\nO agente o remove dos MikroTiks em cerca de 2 segundos. Se ele atacar de novo, volta a ser bloqueado.`)) return;
+  const r = await api("/api/http/release", { method: "POST", body: { ip } });
+  toast(`${r.ip} liberado. O agente está removendo dos MikroTiks…`);
+  refreshSoon();
+  if (currentTab === "http") loadHttp();
+}
+
 async function doBlacklistAdd(entry, comment, expires = 0) {
   if (comment === undefined) {
     comment = prompt(`Incluir ${entry} na blacklist (permanente)?\nEle será bloqueado em todos os MikroTiks.\n\nMotivo (opcional):`, "");
@@ -465,13 +479,14 @@ async function doBlacklistRemove(entry) {
 
 document.addEventListener("click", async (ev) => {
   const btn = ev.target.closest("[data-act]");
-  if (!btn || !["unban", "release", "bl-add", "bl-del"].includes(btn.dataset.act)) return;
+  if (!btn || !["unban", "release", "bl-add", "bl-del", "http-release"].includes(btn.dataset.act)) return;
   btn.disabled = true;
   try {
     if (btn.dataset.act === "unban") await doUnban(btn.dataset.ip);
     if (btn.dataset.act === "release") await doRelease(btn.dataset.ip);
     if (btn.dataset.act === "bl-add") await doBlacklistAdd(btn.dataset.entry);
     if (btn.dataset.act === "bl-del") await doBlacklistRemove(btn.dataset.entry);
+    if (btn.dataset.act === "http-release") await doHttpRelease(btn.dataset.ip);
   } catch (e) {
     toast(e.message, "bad");
   } finally {
@@ -642,6 +657,14 @@ function renderCheck(c) {
   facts.push(`País: ${c.is_network ? "da rede: " : ""}${countryLabel(ci.cc)}`
     + (geoSource ? ` <span class="muted small">(${geoSource})</span>` : "")
     + (ci.asn || ci.as_name ? ` · provedor: ${esc([ci.asn, ci.as_name].filter(Boolean).join(" "))}` : ""));
+  if (c.http && c.http.block) {
+    facts.push(`<strong>Bloqueado por ataque web</strong> (${esc(c.http.block.rule)}, em ${esc(c.http.block.server)}) até ${fmtTs(c.http.block.release_at)}`
+      + (c.http.block.cycles > 1 ? `, ${c.http.block.cycles}ª reincidência` : "") + ".");
+  }
+  if (c.http && c.http.detections.length) {
+    facts.push(`Ataques web: ${c.http.detections.length === 10 ? "10 ou mais" : c.http.detections.length} detecção(ões), a última em ${fmtTs(c.http.detections[0].ts)}: `
+      + c.http.detections.slice(0, 3).map((d) => `<span class="pill">${esc(d.rule)}</span> <span class="mono small">${esc(d.method)} ${esc(d.path.slice(0, 60))} → ${d.status}</span>`).join(" · "));
+  }
   if (c.hold) {
     facts.push(`<strong>Retido no MikroTik</strong> até ${fmtTs(c.hold.release_at)}: o fail2ban liberou em ${fmtTs(c.hold.last_unban)}`
       + ` (jail ${esc(c.hold.jails)}${c.hold.cycles > 1 ? `, ${c.hold.cycles}ª reincidência` : ""}).`);
@@ -874,6 +897,142 @@ $("#delete-confirm").addEventListener("click", async () => {
 });
 
 // ---------------------------------------------------------------------------
+// ataques web: deteccoes nos logs do nginx, regras e bloqueios automaticos
+// ---------------------------------------------------------------------------
+let httpData = null;
+const ACTION_VIEW = { desligada: ["st-muted", "desligada"], alertar: ["st-warn", "alertar"], bloquear: ["st-bad", "bloquear"] };
+
+async function loadHttp() {
+  const params = new URLSearchParams({ hours: $("#http-hours").value });
+  ["rule", "server", "text"].forEach((k) => { const v = $(`#http-${k}`).value.trim(); if (v) params.set(k, v); });
+  try {
+    httpData = await api(`/api/http?${params}`);
+    $("#http-error").innerHTML = "";
+    renderHttp();
+  } catch (e) {
+    $("#http-error").innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+  }
+}
+
+function keepOptions(sel, first, items) {
+  const el = $(sel);
+  const cur = el.value;
+  el.innerHTML = `<option value="">${first}</option>` + items.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+  el.value = cur;
+}
+
+const ipCell = (ip, proxy) => `<button type="button" class="link mono" data-check="${esc(ip)}">${esc(ip)}</button>`
+  + (proxy ? ` <span class="pill warn" title="nunca bloqueado automaticamente">${esc(proxy)}</span>` : "");
+
+function renderHttp() {
+  const d = httpData;
+  const period = { 1: "na última hora", 24: "em 24 h", 168: "em 7 dias", 720: "em 30 dias" }[d.hours] || `em ${d.hours} h`;
+  keepOptions("#http-rule", "todas as regras", d.rules.map((r) => [r.name, r.label]));
+  keepOptions("#http-server", "todos os servidores", d.server_names.map((n) => [n, n]));
+  $("#http-info").textContent = `${d.detections.length} detecção(ões) listada(s)`;
+  $("#http-proxy").innerHTML = d.proxy_suspects.length
+    ? `<div class="alert warn"><strong>IP de proxy no log:</strong> ${d.proxy_suspects.slice(0, 5).map(esc).join(", ")}${d.proxy_suspects.length > 5 ? "…" : ""}.
+       Se o nginx está atrás da Cloudflare ou de outro proxy, o log mostra o IP do proxy, e não o do visitante. Configure o <span class="mono">real_ip</span> no nginx (veja o README).
+       Esses IPs nunca são bloqueados automaticamente.</div>` : "";
+  $("#http-kpis").innerHTML = [
+    [d.totals.detections, `detecções ${period}`], [d.totals.ips, `IPs distintos ${period}`],
+    [d.totals.blocked, "bloqueados agora por ataque web"],
+    [`${d.servers.filter((x) => x.enabled && x.health && !x.health.fails).length}/${d.servers.filter((x) => x.enabled).length}`, "logs acompanhados em dia"],
+  ].map(([v, l]) => `<div class="stat"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join("");
+
+  const admin = can("admin");
+  $("#http-rules").innerHTML = "<thead><tr><th>regra</th><th>o que detecta</th><th>ação</th><th class=\"num\">detecções</th><th class=\"num\">IPs</th></tr></thead><tbody>"
+    + d.rules.map((r) => {
+      const [cls, label] = ACTION_VIEW[r.action] || ["", r.action];
+      const action = admin
+        ? `<select data-http-rule="${esc(r.name)}">${Object.keys(ACTION_VIEW).map((a) => `<option value="${a}" ${a === r.action ? "selected" : ""}>${a}</option>`).join("")}</select>`
+        : `<span class="st ${cls}">${esc(label)}</span>`;
+      return `<tr><td><strong>${esc(r.label)}</strong></td><td class="small muted">${esc(r.description)}</td><td>${action}</td>
+        <td class="num">${r.count}</td><td class="num">${r.ips}</td></tr>`;
+    }).join("") + "</tbody>";
+  const lf = $("#http-limits");
+  Object.entries(d.limits).forEach(([k, v]) => {
+    const el = lf.elements.namedItem(k);
+    if (!el || document.activeElement === el) return;
+    if (el.type === "checkbox") el.checked = !!v; else el.value = v;
+  });
+
+  $("#http-servers").innerHTML = d.servers.length ? `<div class="table-wrap"><table class="table"><tbody>${d.servers.map((x) => {
+    const h = x.health;
+    const st = !x.enabled ? '<span class="pill warn">desativado</span>'
+      : h && h.fails ? `<span class="pill bad">falhando</span><div class="muted small">${esc(h.last_error)}</div>`
+        : h ? '<span class="pill ok">em dia</span>' : '<span class="pill">aguardando</span>';
+    return `<tr><td><strong>${esc(x.name)}</strong></td><td class="mono small">${x.host ? `${esc(x.host)}:` : ""}${esc(x.path)}</td><td>${st}</td></tr>`;
+  }).join("")}</tbody></table></div>` : '<p class="muted small">Nenhum log configurado ainda.</p>';
+
+  $("#http-blocks").innerHTML = d.blocks.length
+    ? "<thead><tr><th>IP</th><th>país</th><th>regra</th><th>servidor</th><th>até</th><th></th></tr></thead><tbody>"
+      + d.blocks.map((b) => `<tr><td>${ipCell(b.ip, b.proxy)}</td><td class="nowrap">${countryLabel(b.country)}</td>
+        <td><span class="pill bad">${esc(b.rule)}</span>${b.cycles > 1 ? ` <span class="muted small">${b.cycles}ª vez</span>` : ""}</td>
+        <td class="small">${esc(b.server)}</td><td class="nowrap small">${fmtTs(b.release_at)}</td>
+        <td>${can("operador") ? `<button type="button" class="btn small" data-act="http-release" data-ip="${esc(b.ip)}">Liberar</button>` : ""}</td></tr>`).join("") + "</tbody>"
+    : '<tbody><tr><td class="empty">nenhum IP bloqueado por ataque web</td></tr></tbody>';
+
+  $("#http-top").innerHTML = d.top_ips.length
+    ? "<thead><tr><th>IP</th><th>país</th><th class=\"num\">detecções</th><th>regras</th><th>servidores</th><th>última</th><th></th></tr></thead><tbody>"
+      + d.top_ips.map((t) => `<tr><td>${ipCell(t.ip, t.proxy)}</td><td class="nowrap">${countryLabel(t.country)}</td><td class="num">${t.n}</td>
+        <td>${(t.rules || "").split(",").map((x) => `<span class="pill">${esc(x)}</span>`).join(" ")}</td>
+        <td class="small">${esc((t.servers || "").split(",").join(", "))}</td><td class="nowrap small">${fmtTs(t.last)}</td>
+        <td><div class="actions">${t.blocked ? '<span class="st st-bad">bloqueado</span>'
+          : (can("operador") && !t.proxy ? `<button type="button" class="btn small" data-act="bl-add" data-entry="${esc(t.ip)}">+ Blacklist</button>` : "")}</div></td></tr>`).join("") + "</tbody>"
+    : '<tbody><tr><td class="empty">nenhuma detecção no período</td></tr></tbody>';
+
+  $("#http-detections").innerHTML = d.detections.length
+    ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>regra</th><th>servidor</th><th>requisição</th><th>User-Agent</th><th>ação</th></tr></thead><tbody>"
+      + d.detections.map((x) => `<tr><td class="nowrap small">${fmtTs(x.ts)}</td><td>${ipCell(x.ip, x.proxy)}</td>
+        <td class="nowrap">${countryLabel(x.country)}</td><td><span class="pill">${esc(x.rule)}</span><div class="muted small">${esc(x.reason)}</div></td>
+        <td class="small">${esc(x.server)}</td>
+        <td class="mono small req" title="${esc(`${x.method} ${x.path}`)}">${esc(x.method)} ${esc(x.path.slice(0, 90))} <span class="muted">→ ${x.status}</span></td>
+        <td class="small muted ua" title="${esc(x.ua)}">${esc(x.ua.slice(0, 60))}</td>
+        <td><span class="st ${x.action === "bloquear" ? "st-bad" : "st-warn"}">${x.action === "bloquear" ? "bloqueado" : "alertado"}</span></td></tr>`).join("") + "</tbody>"
+    : '<tbody><tr><td class="empty">nenhuma detecção no período</td></tr></tbody>';
+}
+
+["#http-hours", "#http-rule", "#http-server"].forEach((sel) => $(sel).addEventListener("change", loadHttp));
+let httpTextTimer = null;
+$("#http-text").addEventListener("input", () => { clearTimeout(httpTextTimer); httpTextTimer = setTimeout(loadHttp, 400); });
+
+// acao de cada regra (administrador): grava na hora
+$("#http-rules").addEventListener("change", async (ev) => {
+  const sel = ev.target.closest("[data-http-rule]");
+  if (!sel) return;
+  const rule = httpData.rules.find((r) => r.name === sel.dataset.httpRule);
+  if (sel.value === "bloquear" && !confirm(`Bloquear automaticamente nos MikroTiks os IPs detectados por "${rule.label}"?\n\nConfira antes, nas últimas detecções, se não há falsos positivos.`)) {
+    sel.value = rule.action;
+    return;
+  }
+  try {
+    await api("/api/settings", { method: "PUT", body: { values: { [`http_rule_${rule.name}`]: sel.value } } });
+    toast(`Regra "${rule.label}": ${sel.value}.`);
+    loadHttp();
+  } catch (e) {
+    toast(e.message, "bad");
+    sel.value = rule.action;
+  }
+});
+
+$("#http-limits").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const values = {};
+  Object.keys(httpData.limits).forEach((k) => {
+    const el = ev.target.elements.namedItem(k);
+    if (el) values[k] = el.type === "checkbox" ? el.checked : el.value;
+  });
+  try {
+    const r = await api("/api/settings", { method: "PUT", body: { values } });
+    toast(r.changed.length ? `Regras salvas: ${r.changed.join(", ")}.` : "Nada mudou.");
+    loadHttp();
+  } catch (e) {
+    toast(e.message, "bad");
+  }
+});
+
+// ---------------------------------------------------------------------------
 // fontes externas (outros servidores com fail2ban, lidos por SSH)
 // ---------------------------------------------------------------------------
 let sourcesData = null;
@@ -895,6 +1054,10 @@ async function loadSources() {
 function sourceStatus(src) {
   const h = src.health;
   if (!src.enabled) return '<span class="pill warn">desativada</span>';
+  if (src.kind === "http") {
+    if (h && h.fails) return `<span class="pill bad">falhando</span><div class="muted small">${esc(h.last_error)}</div>`;
+    return h ? `<span class="pill ok">conectado</span><div class="muted small">desde ${fmtTs(h.last_ok)}</div>` : '<span class="pill">conectando…</span>';
+  }
   if (h && h.fails) {
     return `<span class="pill bad">falhando</span><div class="muted small">${esc(h.last_error)}</div>`
       + (src.fetched_at ? `<div class="muted small">última lista boa: ${fmtTs(src.fetched_at)}${src.stale ? " (expirada)" : ""}</div>` : "");
@@ -909,14 +1072,16 @@ function renderSources() {
   $("#count-sources").textContent = d.sources.length || "";
   $("#source-authkeys").textContent = d.authorized_keys || `não foi possível gerar a chave do agente: ${d.key_error || "?"}`;
   $("#source-authkeys-root").textContent = d.authorized_keys_root || "—";
+  $("#source-authkeys-http").textContent = d.authorized_keys_http || "—";
   $("#source-stale").textContent = d.source_stale || "tempo indeterminado";
-  $("#sources-table").innerHTML = `<thead><tr><th>nome</th><th>servidor</th><th>jails</th><th>situação</th><th class="num">IPs</th><th>chave do servidor</th><th>última alteração</th><th></th></tr></thead><tbody>`
+  $("#sources-table").innerHTML = `<thead><tr><th>nome</th><th>servidor</th><th>jails / log</th><th>situação</th><th class="num">IPs</th><th>chave do servidor</th><th>última alteração</th><th></th></tr></thead><tbody>`
     + (d.sources.length ? d.sources.map((src) => `<tr>
         <td><strong>${esc(src.name)}</strong></td>
-        <td class="mono small">${esc(src.username)}@${esc(src.host)}${src.port !== 22 ? `:${src.port}` : ""}<div class="muted">a cada ${src.interval} s</div></td>
-        <td class="small">${src.jails ? esc(src.jails) : '<span class="muted">todas</span>'}</td>
+        <td class="mono small">${esc(src.username)}@${esc(src.host)}${src.port !== 22 ? `:${src.port}` : ""}<div class="muted">${src.kind === "http" ? "tempo real" : `a cada ${src.interval} s`}</div></td>
+        <td class="small">${src.kind === "http" ? `<span class="pill info">log do nginx</span><div class="mono muted">${esc(src.path)}</div>`
+          : (src.jails ? esc(src.jails) : '<span class="muted">todas</span>')}</td>
         <td>${sourceStatus(src)}</td>
-        <td class="num" title="${esc(Object.entries(src.jail_counts).map(([j, n]) => `${j}: ${n}`).join(", "))}">${src.fetched_at ? src.ip_count : "—"}</td>
+        <td class="num" title="${esc(Object.entries(src.jail_counts).map(([j, n]) => `${j}: ${n}`).join(", "))}">${src.kind === "ssh" && src.fetched_at ? src.ip_count : "—"}</td>
         <td class="mono small">${src.host_keys.length ? src.host_keys.map(([fp, type]) => `<div title="${esc(type)}">${esc(fp.slice(0, 22))}…</div>`).join("") : '<span class="muted">ainda não conectou</span>'}</td>
         <td class="small muted nowrap">${esc(src.updated_by || "")} ${fmtTs(src.updated_at)}</td>
         <td><div class="actions">
@@ -932,6 +1097,11 @@ function renderSources() {
 function sourceTestText(t) {
   const keys = t.host_keys && t.host_keys.length ? ` Chave do servidor: ${t.host_keys.map(([fp]) => fp).join(", ")}.` : "";
   if (!t.ok) return [false, `Falhou: ${t.error}.${keys}`];
+  if (t.kind === "http") {
+    const fmt = t.lines ? ` ${t.parsed} de ${t.lines} no formato esperado (combined)${t.parsed < t.lines ? ": confira o log_format do nginx" : ""}.` : "";
+    return [true, `Conexão OK: ${t.lines} linha(s) do log em 5 s${t.lines ? "" : " (sem tráfego nesse tempo?)"}.${fmt}`
+      + `${t.warning ? ` Aviso: ${t.warning}.` : ""}${keys}`];
+  }
   const jails = Object.entries(t.jails).map(([j, n]) => `${j} (${n})`).join(", ") || "nenhuma jail ativa";
   return [true, `Conexão OK: ${t.total} IP(s) banido(s). Jails: ${jails}. Replicadas: ${t.replicated.join(", ") || "nenhuma"}.${keys}`];
 }
@@ -967,24 +1137,34 @@ $("#sources-table").addEventListener("click", async (ev) => {
   }
 });
 
+function syncSourceKind() {
+  const kind = S("kind").value;
+  $$("#source-form [data-kind]").forEach((el) => { el.hidden = el.dataset.kind !== kind; });
+  if (!editingSource && ["f2b", "f2blog"].includes(S("username").value)) S("username").value = kind === "http" ? "f2blog" : "f2b";
+}
+S("kind").addEventListener("change", syncSourceKind);
+
 function openSourceDialog(src) {
   editingSource = src || null;
   srcForm.reset();
   $("#source-dialog-title").textContent = src ? `Editar ${src.name}` : "Cadastrar fonte";
   $("#source-test-result").innerHTML = "";
   if (src) {
-    ["name", "host", "username", "port", "jails", "interval"].forEach((k) => { S(k).value = src[k]; });
+    ["kind", "name", "host", "username", "port", "jails", "interval", "path"].forEach((k) => { S(k).value = src[k] || ""; });
     S("enabled").checked = src.enabled;
   } else {
     S("username").value = "f2b";
     S("enabled").checked = true;
   }
+  S("kind").disabled = !!src;  // o tipo nao muda depois de cadastrada
+  syncSourceKind();
   srcDlg.showModal();
 }
 
 function sourceFormData() {
   return {
     id: editingSource ? editingSource.id : undefined,
+    kind: S("kind").value, path: S("path").value.trim() || "/var/log/nginx/access.log",
     name: S("name").value.trim(), host: S("host").value.trim(), username: S("username").value.trim(),
     port: S("port").value ? Number(S("port").value) : 22, jails: S("jails").value.trim(),
     interval: S("interval").value ? Number(S("interval").value) : 300, enabled: S("enabled").checked,
@@ -1560,7 +1740,8 @@ $("#log-refresh").addEventListener("click", loadLog);
 // inicio e atualizacao automatica
 // ---------------------------------------------------------------------------
 // cada aba tem o seu intervalo (ex.: log a cada 5 s, estatisticas a cada 5 min), lembrado no navegador
-const AUTO_TABS = { overview: () => loadOverview(), stats: () => loadStats(), log: () => loadLog(), sources: () => loadSources() };
+const AUTO_TABS = { overview: () => loadOverview(), stats: () => loadStats(), log: () => loadLog(), sources: () => loadSources(),
+  http: () => loadHttp() };
 let timer = null;
 function applyAuto() {
   clearInterval(timer);

@@ -47,9 +47,27 @@ SETTINGS = {
     "router_hold_max": ("duration", "90d", None, None, "retencao maxima com reincidencia"),
     "source_stale": ("duration", "24h", None, None,
                      "fonte externa sem resposta: depois deste tempo os IPs dela deixam de valer (vazio = nunca)"),
+    # analise dos logs HTTP (f2b_http.py): acao por regra e limites
+    "http_rule_sondagem": ("choice", "alertar", ("desligada", "alertar", "bloquear"), None, "regra: sondagem de caminhos"),
+    "http_rule_injecao": ("choice", "alertar", ("desligada", "alertar", "bloquear"), None, "regra: injecao na URL"),
+    "http_rule_scanner": ("choice", "alertar", ("desligada", "alertar", "bloquear"), None, "regra: scanner conhecido"),
+    "http_rule_erros": ("choice", "alertar", ("desligada", "alertar", "bloquear"), None, "regra: excesso de erros"),
+    "http_rule_login": ("choice", "alertar", ("desligada", "alertar", "bloquear"), None, "regra: forca bruta em login"),
+    "http_rule_malformada": ("choice", "alertar", ("desligada", "alertar", "bloquear"), None,
+                             "regra: requisicao malformada"),
+    "http_probe_count": ("int", 2, 1, 100, "sondagem: pedidos de caminhos sensiveis em 10 min"),
+    "http_errors_count": ("int", 30, 5, 10000, "excesso de erros: respostas 4xx"),
+    "http_errors_window": ("int", 60, 10, 3600, "excesso de erros: em quantos segundos"),
+    "http_login_count": ("int", 10, 3, 10000, "forca bruta: tentativas de login"),
+    "http_login_window": ("int", 300, 10, 3600, "forca bruta: em quantos segundos"),
+    "http_block_time": ("duration", "24h", None, None, "bloqueio automatico por ataque web (ex.: 24h)"),
+    "http_block_increment": ("bool", True, None, None, "dobrar o bloqueio a cada reincidencia (em 30 dias)"),
+    "http_block_max": ("duration", "30d", None, None, "bloqueio maximo com reincidencia"),
+    "http_retention_days": ("int", 30, 1, 3650, "dias de deteccoes de ataques web guardadas"),
 }
 HEALTH_WINDOW = 86400  # falhas recentes guardadas por roteador/fonte (para o alerta de instabilidade)
-SOURCE_KINDS = ("ssh",)
+SOURCE_KINDS = ("ssh", "http")  # ssh = fail2ban remoto; http = log do nginx remoto (f2b_http.py)
+LOG_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,250}$")
 SOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,30}$")  # vai no nome da jail: "sshd@web01"
 SSH_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
 HOLD_WINDOW = 30 * 86400  # reincidencia: nova liberacao ate 30 dias depois da anterior
@@ -169,6 +187,15 @@ class ConfigStore:
                 data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS source_ignores (source_id TEXT NOT NULL, ip TEXT NOT NULL, created_at INTEGER,
                 created_by TEXT, PRIMARY KEY (source_id, ip));
+            CREATE TABLE IF NOT EXISTS http_detections (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                ip TEXT NOT NULL, rule TEXT NOT NULL, server TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                method TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', status INTEGER, ua TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL DEFAULT 'alertar');
+            CREATE INDEX IF NOT EXISTS http_detections_ts ON http_detections (ts);
+            CREATE INDEX IF NOT EXISTS http_detections_ip ON http_detections (ip);
+            CREATE TABLE IF NOT EXISTS http_blocks (ip TEXT PRIMARY KEY, rule TEXT NOT NULL, server TEXT NOT NULL,
+                created_at INTEGER, last_at INTEGER, release_at INTEGER, cycles INTEGER NOT NULL DEFAULT 1,
+                ended INTEGER NOT NULL DEFAULT 0, released_by TEXT, released_at INTEGER);
         """)
         # 2.2: e-mail do usuario (minusculo, unico), usado tambem para entrar com a conta Google
         if "email" not in [r[1] for r in self.db.execute("PRAGMA table_info(users)")]:
@@ -177,6 +204,12 @@ class ConfigStore:
             except sqlite3.OperationalError:
                 pass  # o agente e o painel sobem juntos: o outro processo ja incluiu a coluna
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users (email) WHERE email IS NOT NULL")
+        # 2.4: fontes de log HTTP (arquivo de log no servidor remoto)
+        if "path" not in [r[1] for r in self.db.execute("PRAGMA table_info(sources)")]:
+            try:
+                self.db.execute("ALTER TABLE sources ADD COLUMN path TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass  # o outro processo ja incluiu a coluna
 
     # -- infraestrutura -------------------------------------------------------------
     def query(self, sql, args=()):
@@ -454,9 +487,12 @@ class ConfigStore:
         host = field("host")
         if not host or host.startswith("-") or not HOST_RE.match(host):
             raise StoreError("host invalido")
-        username = field("username", "root")
+        username = field("username", "f2blog" if kind == "http" else "root")
         if not SSH_USER_RE.match(username):
             raise StoreError("usuario SSH invalido")
+        path = field("path", "/var/log/nginx/access.log") if kind == "http" else ""
+        if kind == "http" and not LOG_PATH_RE.match(path):
+            raise StoreError("arquivo de log invalido (ex.: /var/log/nginx/access.log)")
         try:
             port = int(field("port", "22") or 22)
             interval = int(field("interval", "300") or 300)
@@ -464,28 +500,30 @@ class ConfigStore:
             raise StoreError("porta ou intervalo invalido")
         if not 1 <= port <= 65535 or not 60 <= interval <= 3600:
             raise StoreError("porta (1-65535) ou intervalo (60-3600 s) fora do intervalo")
-        jails = ",".join(sorted({j for j in re.split(r"[,\s]+", field("jails")) if j}))
+        jails = "" if kind == "http" else ",".join(sorted({j for j in re.split(r"[,\s]+", field("jails")) if j}))
         if jails and not re.match(r"^[A-Za-z0-9_.,-]+$", jails):
             raise StoreError("jails invalidas")
         enabled = data.get("enabled", current["enabled"] if current else True)
         return dict(id=current["id"] if current else secrets.token_hex(4), name=name, kind=kind, host=host, port=port,
-                    username=username, jails=jails, interval=interval, enabled=bool(enabled))
+                    username=username, jails=jails, interval=interval, enabled=bool(enabled), path=path)
 
     def save_source(self, source, actor, ip="", created=False):
-        fields = ("name", "kind", "host", "port", "username", "jails", "interval", "enabled")
+        fields = ("name", "kind", "host", "port", "username", "jails", "interval", "enabled", "path")
         before = None if created else self.get_source(source["id"])
         with self._tx() as db:
             if created:
-                db.execute("INSERT INTO sources (id, name, kind, host, port, username, jails, interval, enabled, "
-                           "created_at, created_by, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                db.execute("INSERT INTO sources (id, name, kind, host, port, username, jails, interval, enabled, path, "
+                           "created_at, created_by, updated_at, updated_by) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (source["id"], source["name"], source["kind"], source["host"], source["port"],
                             source["username"], source["jails"], source["interval"], int(source["enabled"]),
-                            now(), actor, now(), actor))
+                            source["path"], now(), actor, now(), actor))
             else:
                 db.execute("UPDATE sources SET name=?, kind=?, host=?, port=?, username=?, jails=?, interval=?, "
-                           "enabled=?, updated_at=?, updated_by=? WHERE id=?",
+                           "enabled=?, path=?, updated_at=?, updated_by=? WHERE id=?",
                            (source["name"], source["kind"], source["host"], source["port"], source["username"],
-                            source["jails"], source["interval"], int(source["enabled"]), now(), actor, source["id"]))
+                            source["jails"], source["interval"], int(source["enabled"]), source["path"], now(), actor,
+                            source["id"]))
         if created:
             self.audit(actor, "fonte.criada", source["name"], {k: source[k] for k in fields if k != "name"}, ip)
         else:
@@ -499,7 +537,7 @@ class ConfigStore:
             db.execute("DELETE FROM sources WHERE id = ?", (sid,))
             db.execute("DELETE FROM source_snapshots WHERE source_id = ?", (sid,))
             db.execute("DELETE FROM source_ignores WHERE source_id = ?", (sid,))
-            db.execute("DELETE FROM health WHERE key = ?", ("fonte:" + sid,))
+            db.execute("DELETE FROM health WHERE key IN (?, ?)", ("fonte:" + sid, "http:" + sid))
         self.audit(actor, "fonte.removida", source["name"], {"host": source["host"]}, ip)
         return source
 
@@ -685,6 +723,68 @@ class ConfigStore:
     def next_hold_release(self):
         rows = self.query("SELECT MIN(release_at) AS t FROM holds WHERE ended = 0 AND release_at > ?", (now(),))
         return rows[0]["t"] if rows else None
+
+    # -- ataques web: deteccoes e bloqueios automaticos (f2b_http.py) -------------------
+    def http_detection_add(self, det):
+        with self.lock:
+            self.db.execute("INSERT INTO http_detections (ts, ip, rule, server, reason, method, path, status, ua, action) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (det["ts"], det["ip"], det["rule"], det["server"], det.get("reason", ""),
+                             det.get("method", ""), det.get("path", ""), det.get("status"), det.get("ua", ""),
+                             det.get("action", "alertar")))
+
+    def http_purge(self, days):
+        with self.lock:
+            return self.db.execute("DELETE FROM http_detections WHERE ts < ?", (now() - days * 86400,)).rowcount
+
+    @staticmethod
+    def http_block_duration(settings, cycles):
+        base = parse_duration(settings.get("http_block_time")) or 86400
+        if not settings.get("http_block_increment"):
+            return base
+        cap = parse_duration(settings.get("http_block_max")) or base
+        return min(base * (2 ** max(0, cycles - 1)), max(cap, base))
+
+    def http_block(self, ip, rule, server, settings, ts=None):
+        """Bloqueia `ip` por ataque web. Retorna a linha do bloqueio novo, ou None se ja estava bloqueado."""
+        ts = int(ts or now())
+        with self._tx() as db:
+            row = db.execute("SELECT * FROM http_blocks WHERE ip = ?", (ip,)).fetchone()
+            if row is not None and not row["ended"] and row["release_at"] > ts:
+                return None
+            recent = row is not None and row["last_at"] and ts - row["last_at"] <= HOLD_WINDOW
+            cycles = (row["cycles"] + 1) if recent else 1
+            release = ts + self.http_block_duration(settings, cycles)
+            db.execute("INSERT OR REPLACE INTO http_blocks (ip, rule, server, created_at, last_at, release_at, cycles, "
+                       "ended) VALUES (?, ?, ?, ?, ?, ?, ?, 0)", (ip, rule, server, ts, ts, release, cycles))
+        self.audit("agente", "http.bloqueio", ip, {"regra": rule, "servidor": server, "reincidencia": cycles,
+                                                   "ate": time.strftime("%Y-%m-%d %H:%M", time.localtime(release))})
+        return {"ip": ip, "rule": rule, "server": server, "release_at": release, "cycles": cycles}
+
+    def http_blocks_active(self):
+        return self.query("SELECT * FROM http_blocks WHERE ended = 0 AND release_at > ? ORDER BY release_at", (now(),))
+
+    def http_release(self, ip, actor, ip_addr="", reason=""):
+        """Libera agora um bloqueio por ataque web. Retorna True se havia um."""
+        with self._tx() as db:
+            row = db.execute("SELECT * FROM http_blocks WHERE ip = ? AND ended = 0 AND release_at > ?",
+                             (ip, now())).fetchone()
+            if row is None:
+                return False
+            db.execute("UPDATE http_blocks SET ended=1, released_by=?, released_at=? WHERE ip=?", (actor, now(), ip))
+        self.audit(actor, "http.liberado", ip, dict({"regra": row["rule"]}, **({"motivo": reason} if reason else {})),
+                   ip_addr)
+        return True
+
+    def expire_http_blocks(self):
+        """Encerra os bloqueios vencidos. Retorna os encerrados."""
+        rows = self.query("SELECT * FROM http_blocks WHERE ended = 0 AND release_at <= ?", (now(),))
+        for r in rows:
+            with self._tx() as db:
+                db.execute("UPDATE http_blocks SET ended=1, released_by='agente', released_at=? WHERE ip=? AND ended=0",
+                           (now(), r["ip"]))
+            self.audit("agente", "http.expirado", r["ip"], {"regra": r["rule"], "reincidencia": r["cycles"]})
+        return rows
 
     # -- usuarios -------------------------------------------------------------------
     def users(self):

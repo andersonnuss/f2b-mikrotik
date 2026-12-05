@@ -115,13 +115,16 @@ class SshSources:
                       "apagar a chave do servidor")
 
     # -- leitura --------------------------------------------------------------------
-    def command(self, source):
+    def base_command(self, source, extra=()):
+        """ssh ... -- host (sem o comando remoto)."""
         return self.ssh + [
             "-F", os.devnull, "-i", self.key, "-p", str(int(source["port"])), "-l", source["username"],
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + self.known_hosts,
-            "-o", "GlobalKnownHostsFile=" + os.devnull, "-o", "LogLevel=ERROR",
-            "--", source["host"]] + remote_command(source["username"])
+            "-o", "GlobalKnownHostsFile=" + os.devnull, "-o", "LogLevel=ERROR"] + list(extra) + ["--", source["host"]]
+
+    def command(self, source):
+        return self.base_command(source) + remote_command(source["username"])
 
     def fetch(self, source):
         """Le os IPs banidos da fonte: {jail: [ips]} (todas as jails; o filtro e aplicado por quem chama)."""

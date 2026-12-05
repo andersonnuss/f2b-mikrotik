@@ -33,6 +33,14 @@ ssh_client = /usr/bin/ssh
 ssh_keygen = /usr/bin/ssh-keygen
 ssh_dir = /var/lib/f2b-mikrotik/ssh
 
+[http]
+; ataques web: logs de acesso do nginx NESTA maquina, separados por virgula (vazio = nenhum).
+; Logs de outros servidores sao cadastrados no painel (aba Fontes, tipo "log do nginx").
+; Formato esperado: o "combined" (ou o "main") padrao do nginx.
+logs =
+; nome deste servidor nas deteccoes
+name = local
+
 [web]
 ; painel web (f2b_web.py). Use 127.0.0.1 para aceitar so acessos locais.
 bind = 0.0.0.0
