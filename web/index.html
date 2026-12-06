@@ -356,6 +356,12 @@
           </div>
         </div>
       </div>
+      <div class="card mt" id="combos-card">
+        <div class="chart-head"><h2>Regras combinadas <span class="muted small">(bloqueiam quando o mesmo IP junta detecções de regras diferentes)</span></h2>
+          <button class="btn small" type="button" id="combo-add">+ Nova regra</button></div>
+        <p class="muted small">Cada regra de ataque web pode só alertar; a combinação é que bloqueia. Todas as regras combinadas ativas valem ao mesmo tempo, e basta uma ser atendida. Whitelist, redes privadas e Cloudflare nunca são bloqueadas.</p>
+        <div class="table-wrap"><table class="table" id="combos-table"></table></div>
+      </div>
     </section>
 
     <section id="tab-users" class="tab">
@@ -499,6 +505,38 @@
         <span class="spacer"></span>
         <button type="button" class="btn" id="repeat-cancel">Cancelar</button>
         <button type="submit" class="btn primary" id="repeat-save" disabled>Incluir na blacklist</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="combo-dialog" class="wide">
+    <form id="combo-form" method="dialog" autocomplete="off">
+      <h2 id="combo-dialog-title">Nova regra combinada</h2>
+      <div class="form-grid">
+        <label>Nome<input name="name" required maxlength="40" pattern="[A-Za-z0-9_.\-]{1,40}" class="mono" placeholder="exploracao-ruidosa"></label>
+        <label>Janela<select name="window">
+          <option value="3600">1 hora</option>
+          <option value="21600">6 horas</option>
+          <option value="86400">24 horas</option>
+        </select></label>
+        <label>Bloquear por<select name="block">
+          <option value="">o tempo dos ataques web (dobra na reincidência)</option>
+          <option value="24h">24 horas</option>
+          <option value="7d">7 dias</option>
+          <option value="30d">30 dias</option>
+        </select></label>
+        <label class="check-inline"><input type="checkbox" name="enabled" checked> ativa</label>
+      </div>
+      <div class="table-wrap mt"><table class="table" id="combo-grid"></table></div>
+      <div id="combo-sentence" class="combo-sentence"></div>
+      <div id="combo-warn" class="combo-warn"></div>
+      <div id="combo-sim" class="repeat-result"></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="combo-simulate">Simular últimos 7 dias</button>
+        <button type="button" class="btn" id="combo-delete">Excluir</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="combo-cancel">Cancelar</button>
+        <button type="submit" class="btn primary" id="combo-save">Salvar</button>
       </div>
     </form>
   </dialog>

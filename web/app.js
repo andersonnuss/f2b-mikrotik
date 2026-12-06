@@ -1459,6 +1459,7 @@ async function loadSettings() {
     $("#settings-error").innerHTML = "";
     renderSettings();
     loadHttpLogs();
+    loadCombos();
   } catch (e) {
     $("#settings-error").innerHTML = `<div class="alert">${esc(e.message)}</div>`;
   }
@@ -1505,6 +1506,190 @@ sform.addEventListener("submit", async (ev) => {
       + (r.holds_released.length ? ` Retenção desligada: ${r.holds_released.length} IP(s) liberado(s) nos MikroTiks.` : "")
       : "Nada mudou.");
     loadSettings();
+  } catch (e) {
+    toast(e.message, "bad");
+  }
+});
+
+// regras combinadas: bloqueio quando o mesmo IP junta deteccoes de regras diferentes na janela
+let combosData = null;
+let editingCombo = null;
+let comboState = {};  // regra -> "all" (obrigatoria) | "any" (pelo menos uma destas)
+const cdlg = $("#combo-dialog");
+const cform = $("#combo-form");
+const CF = (n) => cform.elements.namedItem(n);
+const WINDOW_LABEL = { 3600: "1 hora", 21600: "6 horas", 86400: "24 horas" };
+const BLOCK_LABEL = { "": "tempo padrão", "24h": "24 horas", "7d": "7 dias", "30d": "30 dias" };
+
+function termLabel(t) {
+  const x = combosData && combosData.terms.find((y) => y.name === t);
+  return x ? x.label.split(" (")[0] : t;
+}
+
+function comboSentence(all, any) {
+  const parts = all.map(termLabel);
+  if (any.length) parts.push(any.length > 1 ? `(${any.map(termLabel).join(" OU ")})` : termLabel(any[0]));
+  return parts.join(" E ");
+}
+
+async function loadCombos() {
+  try {
+    combosData = await api("/api/http/combos");
+    renderCombos();
+  } catch (e) {
+    $("#combos-table").innerHTML = `<tbody><tr><td class="empty">${esc(e.message)}</td></tr></tbody>`;
+  }
+}
+
+function renderCombos() {
+  const list = combosData.combos;
+  $("#combos-table").innerHTML = list.length
+    ? "<thead><tr><th>nome</th><th>condição</th><th>janela</th><th>bloqueio</th><th>situação</th><th></th></tr></thead><tbody>"
+      + list.map((c) => `<tr><td><strong>${esc(c.name)}</strong>${c.created_by === "sugestao" && c.updated_by === "sugestao" ? ' <span class="pill">sugestão</span>' : ""}</td>
+        <td class="small">${esc(comboSentence(c.all_rules, c.any_rules))}</td>
+        <td class="nowrap small">${WINDOW_LABEL[c.window] || `${c.window} s`}</td>
+        <td class="nowrap small">${esc(BLOCK_LABEL[c.block] || c.block)}</td>
+        <td><label class="check-inline small"><input type="checkbox" data-combo-toggle="${esc(c.id)}" ${c.enabled ? "checked" : ""}> ${c.enabled ? '<span class="st st-ok">ativa</span>' : '<span class="st st-muted">inativa</span>'}</label></td>
+        <td><button type="button" class="btn small" data-combo-edit="${esc(c.id)}">Editar</button></td></tr>`).join("") + "</tbody>"
+    : '<tbody><tr><td class="empty">nenhuma regra combinada: use + Nova regra</td></tr></tbody>';
+}
+
+function renderComboGrid() {
+  $("#combo-grid").innerHTML = "<thead><tr><th>regra</th><th class=\"center\">obrigatória (E)</th><th class=\"center\">pelo menos uma destas (OU)</th></tr></thead><tbody>"
+    + combosData.terms.map((t) => {
+      const note = t.name === "ia" ? (combosData.ai_enabled ? "só junto de outra regra" : "triagem por IA desligada")
+        : (t.action === "desligada" ? "regra desligada: não gera detecções" : "");
+      return `<tr><td>${esc(t.label)}${note ? ` <span class="muted small">${esc(note)}</span>` : ""}</td>
+        <td class="center"><input type="checkbox" data-term="${t.name}" data-mode="all" ${comboState[t.name] === "all" ? "checked" : ""}></td>
+        <td class="center"><input type="checkbox" data-term="${t.name}" data-mode="any" ${comboState[t.name] === "any" ? "checked" : ""}></td></tr>`;
+    }).join("") + "</tbody>";
+}
+
+function comboSel() {
+  const order = combosData.terms.map((t) => t.name);
+  const all = order.filter((t) => comboState[t] === "all");
+  const any = order.filter((t) => comboState[t] === "any");
+  return { all, any };
+}
+
+function comboProblem(all, any) {
+  if (!all.length && !any.length) return "Marque as regras da combinação.";
+  if (all.length + (any.length ? 1 : 0) < 2) return "A combinação precisa de pelo menos duas condições. Para uma só, use a ação da própria regra.";
+  if (![...all, ...any].some((t) => t !== "ia") || (all.length === 1 && all[0] === "ia" && !any.some((t) => t !== "ia"))) {
+    return "A IA não pode bloquear sozinha: combine com pelo menos uma regra.";
+  }
+  return "";
+}
+
+function syncCombo() {
+  const { all, any } = comboSel();
+  const win = WINDOW_LABEL[CF("window").value];
+  $("#combo-sentence").innerHTML = all.length || any.length
+    ? `Bloqueia o IP que, em ${esc(win)}, tiver: <strong>${esc(comboSentence(all, any))}</strong>` : "";
+  $("#combo-warn").textContent = comboProblem(all, any);
+  $("#combo-sim").innerHTML = "";
+}
+
+function openComboDialog(c) {
+  editingCombo = c || null;
+  cform.reset();
+  comboState = {};
+  if (c) {
+    c.all_rules.forEach((t) => { comboState[t] = "all"; });
+    c.any_rules.forEach((t) => { comboState[t] = "any"; });
+    CF("name").value = c.name;
+    CF("window").value = String(c.window);
+    CF("block").value = c.block;
+    CF("enabled").checked = c.enabled;
+  } else {
+    CF("window").value = "3600";
+    CF("enabled").checked = true;
+  }
+  $("#combo-dialog-title").textContent = c ? `Editar ${c.name}` : "Nova regra combinada";
+  $("#combo-delete").hidden = !c;
+  renderComboGrid();
+  syncCombo();
+  cdlg.showModal();
+}
+
+function comboBody() {
+  const { all, any } = comboSel();
+  return { name: CF("name").value.trim(), all_rules: all, any_rules: any, window: Number(CF("window").value),
+    block: CF("block").value, enabled: CF("enabled").checked };
+}
+
+$("#combo-add").addEventListener("click", () => openComboDialog(null));
+$("#combo-cancel").addEventListener("click", () => cdlg.close());
+CF("window").addEventListener("change", syncCombo);
+$("#combo-grid").addEventListener("change", (ev) => {
+  const cb = ev.target.closest("[data-term]");
+  if (!cb) return;
+  if (cb.checked) comboState[cb.dataset.term] = cb.dataset.mode; else delete comboState[cb.dataset.term];
+  renderComboGrid();
+  syncCombo();
+});
+$("#combos-table").addEventListener("click", (ev) => {
+  const b = ev.target.closest("[data-combo-edit]");
+  if (b) openComboDialog(combosData.combos.find((c) => c.id === b.dataset.comboEdit));
+});
+$("#combos-table").addEventListener("change", async (ev) => {
+  const cb = ev.target.closest("[data-combo-toggle]");
+  if (!cb) return;
+  const c = combosData.combos.find((x) => x.id === cb.dataset.comboToggle);
+  try {
+    await api(`/api/http/combos/${c.id}`, { method: "PUT", body: { enabled: cb.checked } });
+    toast(`Regra ${c.name} ${cb.checked ? "ativada" : "desativada"}.`);
+  } catch (e) {
+    toast(e.message, "bad");
+  }
+  loadCombos();
+});
+
+$("#combo-simulate").addEventListener("click", async () => {
+  const box = $("#combo-sim");
+  const body = comboBody();
+  const problem = comboProblem(body.all_rules, body.any_rules);
+  if (problem) { $("#combo-warn").textContent = problem; return; }
+  if (editingCombo) body.id = editingCombo.id;
+  box.innerHTML = '<p class="muted small">Aplicando a regra ao histórico dos últimos 7 dias…</p>';
+  try {
+    const d = await api("/api/http/combos/simulate", { method: "POST", body });
+    box.innerHTML = (d.total
+      ? `<p class="small"><strong>${d.would_block}</strong> IP(s) teriam sido bloqueados nos últimos ${d.days} dias${d.protected ? ` (mais ${d.protected} protegido(s): whitelist, rede privada ou Cloudflare)` : ""}:</p>
+        <div class="table-wrap"><table class="table"><thead><tr><th>IP</th><th>país</th><th>site (Host)</th><th>detecções na janela</th><th>quando</th></tr></thead><tbody>`
+        + d.matches.map((m) => `<tr><td class="mono">${esc(m.ip)}${m.protected ? ` <span class="pill warn">${esc(m.protected)}</span>` : ""}${m.blocked_now ? ' <span class="st st-bad">bloqueado agora</span>' : ""}</td>
+          <td class="nowrap">${countryLabel(m.country)}</td><td class="mono small">${esc(m.hosts.join(", ")) || '<span class="muted">—</span>'}</td>
+          <td class="small">${Object.entries(m.counts).map(([k, n]) => `${esc(termLabel(k))} ${n}×`).join(", ")}</td>
+          <td class="nowrap small">${fmtTs(m.ts)}</td></tr>`).join("") + "</tbody></table></div>"
+      : `<p class="small">Nenhum IP teria sido bloqueado nos últimos ${d.days} dias.</p>`);
+  } catch (e) {
+    box.innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+  }
+});
+
+cform.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const body = comboBody();
+  const problem = comboProblem(body.all_rules, body.any_rules);
+  if (problem) { $("#combo-warn").textContent = problem; return; }
+  try {
+    if (editingCombo) await api(`/api/http/combos/${editingCombo.id}`, { method: "PUT", body });
+    else await api("/api/http/combos", { method: "POST", body });
+    cdlg.close();
+    toast(`Regra combinada ${body.name} salva${body.enabled ? " e ativa" : " (inativa)"}.`);
+    loadCombos();
+  } catch (e) {
+    $("#combo-warn").textContent = e.message;
+  }
+});
+
+$("#combo-delete").addEventListener("click", async () => {
+  if (!editingCombo || !confirm(`Excluir a regra combinada ${editingCombo.name}?\n\nBloqueios que ela já fez continuam até vencer.`)) return;
+  try {
+    await api(`/api/http/combos/${editingCombo.id}`, { method: "DELETE" });
+    cdlg.close();
+    toast(`Regra ${editingCombo.name} excluída.`);
+    loadCombos();
   } catch (e) {
     toast(e.message, "bad");
   }

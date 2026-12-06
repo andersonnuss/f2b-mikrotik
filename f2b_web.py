@@ -954,6 +954,78 @@ class Panel:
         self.refresh(force=True)
         return dict(self.http_logs(), changed=sorted(diff))
 
+    # -- regras combinadas ---------------------------------------------------------------
+    def combos(self):
+        labels = dict((k, v[0]) for k, v in f2b_http.RULES.items())
+        labels["ia"] = "IA: malicioso (>= %d%%)" % f2b_store.COMBO_IA_CONFIDENCE
+        return {"combos": self.store.http_combos(),
+                "terms": [{"name": t, "label": labels[t],
+                           "action": self.agent.settings.get("http_rule_" + t, "") if t != "ia" else ""}
+                          for t in f2b_store.COMBO_TERMS],
+                "windows": list(f2b_store.COMBO_WINDOWS), "ai_enabled": bool(self.agent.settings["ai_enabled"])}
+
+    def combo_create(self, data, who, ip):
+        with self.write_lock:
+            combo = self.store.save_combo(self.store.validate_combo(data), who, ip, created=True)
+        self.refresh(force=True)
+        return combo
+
+    def combo_update(self, cid, data, who, ip):
+        with self.write_lock:
+            combo = self.store.save_combo(self.store.validate_combo(data, self.store.get_combo(cid)), who, ip)
+        self.refresh(force=True)
+        return combo
+
+    def combo_delete(self, cid, who, ip):
+        with self.write_lock:
+            self.store.delete_combo(cid, who, ip)
+        self.refresh(force=True)
+        return {"ok": True}
+
+    def combo_simulate(self, data, days=7):
+        """Quais IPs a regra teria bloqueado nos ultimos `days` dias (sem gravar nada)."""
+        current = self.store.get_combo(data["id"]) if data.get("id") else None
+        combo = self.store.validate_combo(dict(data, name=data.get("name") or "simulacao"), current) \
+            if not current else self.store.validate_combo(dict(data, name=current["name"]), current)
+        now = int(time.time())
+        since = now - days * 86400
+        q = self.store.query
+        events = {}
+        for row in q("SELECT ip, ts, rule, host, server FROM http_detections WHERE ts >= ? ORDER BY ts",
+                     (since - combo["window"],)):
+            events.setdefault(row["ip"], []).append(row)
+        for row in q("SELECT ip, ts, server FROM ai_verdicts WHERE ts >= ? AND verdict = 'malicioso' AND confidence >= ? "
+                     "ORDER BY ts", (since - combo["window"], f2b_store.COMBO_IA_CONFIDENCE)):
+            events.setdefault(row["ip"], []).append(dict(row, rule="ia", host=""))
+        blocked = {b["ip"] for b in self.store.http_blocks_active()}
+        matches, protected = [], 0
+        for ip_, evs in events.items():
+            evs.sort(key=lambda e: e["ts"])
+            start = 0
+            for i, ev in enumerate(evs):  # cada deteccao e um momento em que a regra seria testada
+                while evs[start]["ts"] < ev["ts"] - combo["window"]:
+                    start += 1
+                if ev["ts"] < since:
+                    continue
+                window = evs[start:i + 1]
+                present = {e["rule"] for e in window}
+                if not self.store.combo_matches(combo, present):
+                    continue
+                entry = core.normalize_ip(ip_)
+                guard = f2b_http.proxy_kind(ip_) or ("whitelist" if entry is None or self.agent._whitelisted(entry) else None)
+                counts = {}
+                for e in window:
+                    counts[e["rule"]] = counts.get(e["rule"], 0) + 1
+                matches.append({"ip": ip_, "ts": ev["ts"], "counts": counts, "country": self.country(ip_),
+                                "hosts": sorted({e["host"] for e in window if e.get("host")}),
+                                "servers": sorted({e["server"] for e in window if e.get("server")}),
+                                "protected": guard, "blocked_now": ip_ in blocked})
+                protected += 1 if guard else 0
+                break
+        matches.sort(key=lambda m: -m["ts"])
+        return {"days": days, "total": len(matches), "would_block": len(matches) - protected,
+                "protected": protected, "matches": matches[:200]}
+
     # -- triagem por IA ---------------------------------------------------------------
     def ai_info(self, since):
         s = self.agent.settings
@@ -1442,6 +1514,22 @@ class Handler(BaseHTTPRequestHandler):
         self._body()
         return self._json(200, self.panel.ai_run(user["username"], self.ip))
 
+    def h_combos(self, _u, _q):
+        return self._json(200, self.panel.combos())
+
+    def h_combo_add(self, user, _q):
+        return self._json(201, _err(self.panel.combo_create, self._body(), user["username"], self.ip))
+
+    def h_combo_put(self, user, _q, cid):
+        return self._json(200, _err(self.panel.combo_update, cid, self._body(), user["username"], self.ip))
+
+    def h_combo_del(self, user, _q, cid):
+        self._body()
+        return self._json(200, _err(self.panel.combo_delete, cid, user["username"], self.ip))
+
+    def h_combo_sim(self, _u, _q):
+        return self._json(200, _err(self.panel.combo_simulate, self._body()))
+
     def h_ai_test(self, user, _q):
         self._body()
         return self._json(200, self.panel.ai_test(user["username"], self.ip))
@@ -1606,6 +1694,11 @@ ROUTES = [
     ("POST", r"/api/http/logs/discover", "admin", Handler.h_http_discover),
     ("POST", r"/api/ai/run", "admin", Handler.h_ai_run),
     ("POST", r"/api/ai/test", "admin", Handler.h_ai_test),
+    ("GET", r"/api/http/combos", "admin", Handler.h_combos),
+    ("POST", r"/api/http/combos", "admin", Handler.h_combo_add),
+    ("POST", r"/api/http/combos/simulate", "admin", Handler.h_combo_sim),
+    ("PUT", r"/api/http/combos/([0-9a-f]+)", "admin", Handler.h_combo_put),
+    ("DELETE", r"/api/http/combos/([0-9a-f]+)", "admin", Handler.h_combo_del),
     ("POST", r"/api/ai/decide", "operador", Handler.h_ai_decide),
     ("GET", r"/api/sources", "admin", Handler.h_sources),
     ("POST", r"/api/sources", "admin", Handler.h_source_add),

@@ -81,6 +81,18 @@ SOURCE_KINDS = ("ssh", "http")  # ssh = fail2ban remoto; http = log do nginx rem
 LOG_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,250}$")
 SOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,30}$")  # vai no nome da jail: "sshd@web01"
 SSH_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
+# regras combinadas: bloqueiam quando o mesmo IP junta deteccoes de regras diferentes numa janela
+COMBO_TERMS = ("sondagem", "injecao", "scanner", "erros", "login", "malformada", "ia")
+COMBO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+COMBO_WINDOWS = (3600, 6 * 3600, 86400)
+COMBO_IA_CONFIDENCE = 90  # "ia" = a triagem deu malicioso com pelo menos esta confianca
+COMBO_SUGGESTIONS = [  # cadastradas inativas na primeira vez, para simular e ligar
+    ("varredura-exploracao", ["sondagem", "injecao"], []),
+    ("exploracao-ruidosa", ["injecao"], ["malformada", "erros"]),
+    ("scanner-ativo", ["scanner"], ["sondagem", "injecao"]),
+    ("forca-bruta-reconhecimento", ["login"], ["sondagem", "scanner"]),
+    ("varredura-completa", ["sondagem", "injecao", "erros"], []),
+]
 HOLD_WINDOW = 30 * 86400  # reincidencia: nova liberacao ate 30 dias depois da anterior
 DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
@@ -217,6 +229,10 @@ class ConfigStore:
                 error TEXT NOT NULL DEFAULT '', duration_ms INTEGER, cost REAL, raw TEXT NOT NULL DEFAULT '',
                 ips TEXT NOT NULL DEFAULT '[]');
             CREATE INDEX IF NOT EXISTS ai_runs_ts ON ai_runs (ts);
+            CREATE TABLE IF NOT EXISTS http_combos (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                all_rules TEXT NOT NULL DEFAULT '', any_rules TEXT NOT NULL DEFAULT '', window INTEGER NOT NULL,
+                block TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 0, created_at INTEGER, created_by TEXT,
+                updated_at INTEGER, updated_by TEXT);
             CREATE TABLE IF NOT EXISTS http_blocks (ip TEXT PRIMARY KEY, rule TEXT NOT NULL, server TEXT NOT NULL,
                 created_at INTEGER, last_at INTEGER, release_at INTEGER, cycles INTEGER NOT NULL DEFAULT 1,
                 ended INTEGER NOT NULL DEFAULT 0, released_by TEXT, released_at INTEGER);
@@ -228,6 +244,7 @@ class ConfigStore:
             except sqlite3.OperationalError:
                 pass  # o agente e o painel sobem juntos: o outro processo ja incluiu a coluna
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users (email) WHERE email IS NOT NULL")
+        self._seed_combos()
         # 2.7: site (Host) pedido nas deteccoes de ataques web
         if "host" not in [r[1] for r in self.db.execute("PRAGMA table_info(http_detections)")]:
             try:
@@ -835,6 +852,107 @@ class ConfigStore:
                 db.execute("UPDATE http_blocks SET ended=1, released_by='agente', released_at=? WHERE ip=? AND ended=0",
                            (now(), r["ip"]))
             self.audit("agente", "http.expirado", r["ip"], {"regra": r["rule"], "reincidencia": r["cycles"]})
+        return rows
+
+    # -- regras combinadas ---------------------------------------------------------------
+    def _seed_combos(self):
+        """Primeira vez: cadastra as sugestoes inativas (apagadas depois, nao voltam)."""
+        with self._tx(immediate=True) as db:
+            if db.execute("SELECT 1 FROM meta WHERE key = 'combos_seeded'").fetchone():
+                return
+            for name, all_r, any_r in COMBO_SUGGESTIONS:
+                db.execute("INSERT OR IGNORE INTO http_combos (id, name, all_rules, any_rules, window, block, enabled, "
+                           "created_at, created_by, updated_at, updated_by) VALUES (?, ?, ?, ?, 3600, '', 0, ?, "
+                           "'sugestao', ?, 'sugestao')",
+                           (secrets.token_hex(4), name, ",".join(all_r), ",".join(any_r), now(), now()))
+            db.execute("INSERT INTO meta VALUES ('combos_seeded', ?)", (str(now()),))
+
+    def http_combos(self):
+        return [dict(r, enabled=bool(r["enabled"]), all_rules=[x for x in r["all_rules"].split(",") if x],
+                     any_rules=[x for x in r["any_rules"].split(",") if x])
+                for r in self.query("SELECT * FROM http_combos ORDER BY created_at, rowid")]
+
+    def get_combo(self, cid):
+        for c in self.http_combos():
+            if c["id"] == cid:
+                return c
+        raise StoreError("regra combinada nao encontrada", 404)
+
+    def validate_combo(self, data, current=None):
+        if not isinstance(data, dict):
+            raise StoreError("dados invalidos")
+        name = str(data.get("name", current["name"] if current else "") or "").strip()
+        if not COMBO_NAME_RE.match(name):
+            raise StoreError("nome invalido: use 1 a 40 letras, numeros ou . _ -")
+        if any(c["name"].lower() == name.lower() and (not current or c["id"] != current["id"]) for c in self.http_combos()):
+            raise StoreError("ja existe uma regra combinada chamada %s" % name, 409)
+
+        def terms(key):
+            value = data.get(key, current[key] if current else [])
+            if not isinstance(value, list) or not all(v in COMBO_TERMS for v in value):
+                raise StoreError("regra desconhecida em %s" % key)
+            return sorted(set(value), key=COMBO_TERMS.index)
+        all_r, any_r = terms("all_rules"), terms("any_rules")
+        if set(all_r) & set(any_r):
+            raise StoreError("uma regra nao pode ser obrigatoria e estar no 'pelo menos uma' ao mesmo tempo")
+        if len(all_r) + (1 if any_r else 0) < 2:
+            raise StoreError("a combinacao precisa de pelo menos duas condicoes (para uma so, use a acao da propria regra)")
+        if not (set(all_r) | set(any_r)) - {"ia"} or (all_r == ["ia"] and not (set(any_r) - {"ia"})):
+            raise StoreError("a IA nao pode bloquear sozinha: combine com pelo menos uma regra")
+        if any_r == ["ia"] and not all_r:
+            raise StoreError("a IA nao pode bloquear sozinha: combine com pelo menos uma regra")
+        try:
+            window = int(data.get("window", current["window"] if current else 3600))
+        except (TypeError, ValueError):
+            window = -1
+        if window not in COMBO_WINDOWS:
+            raise StoreError("janela invalida")
+        block = str(data.get("block", current["block"] if current else "") or "").strip()
+        if block and (not DURATION_RE.match(block) or not parse_duration(block)):
+            raise StoreError("tempo de bloqueio invalido")
+        enabled = bool(data.get("enabled", current["enabled"] if current else True))
+        return dict(id=current["id"] if current else secrets.token_hex(4), name=name, all_rules=all_r, any_rules=any_r,
+                    window=window, block=block, enabled=enabled)
+
+    def save_combo(self, combo, actor, ip="", created=False):
+        before = None if created else self.get_combo(combo["id"])
+        row = (combo["name"], ",".join(combo["all_rules"]), ",".join(combo["any_rules"]), combo["window"], combo["block"],
+               int(combo["enabled"]), now(), actor)
+        with self._tx() as db:
+            if created:
+                db.execute("INSERT INTO http_combos (name, all_rules, any_rules, window, block, enabled, updated_at, "
+                           "updated_by, id, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           row + (combo["id"], now(), actor))
+            else:
+                db.execute("UPDATE http_combos SET name=?, all_rules=?, any_rules=?, window=?, block=?, enabled=?, "
+                           "updated_at=?, updated_by=? WHERE id=?", row + (combo["id"],))
+        fields = ("name", "all_rules", "any_rules", "window", "block", "enabled")
+        if created:
+            self.audit(actor, "http.combo_criada", combo["name"], {k: combo[k] for k in fields if k != "name"}, ip)
+        else:
+            self.audit(actor, "http.combo_alterada", combo["name"],
+                       {k: [before[k], combo[k]] for k in fields if before[k] != combo[k]}, ip)
+        return combo
+
+    def delete_combo(self, cid, actor, ip=""):
+        combo = self.get_combo(cid)
+        with self._tx() as db:
+            db.execute("DELETE FROM http_combos WHERE id = ?", (cid,))
+        self.audit(actor, "http.combo_removida", combo["name"], None, ip)
+        return combo
+
+    @staticmethod
+    def combo_matches(combo, present):
+        """`present`: regras vistas para o IP dentro da janela (inclui 'ia')."""
+        return set(combo["all_rules"]) <= present and (not combo["any_rules"] or bool(set(combo["any_rules"]) & present))
+
+    def ip_terms(self, ip, since):
+        """[(ts, regra)] do IP desde `since`: deteccoes e vereditos 'malicioso' confiantes da IA (termo 'ia')."""
+        rows = [(r["ts"], r["rule"]) for r in self.query("SELECT ts, rule FROM http_detections WHERE ip = ? AND ts >= ?",
+                                                         (ip, since))]
+        rows += [(r["ts"], "ia") for r in self.query(
+            "SELECT ts FROM ai_verdicts WHERE ip = ? AND ts >= ? AND verdict = 'malicioso' AND confidence >= ?",
+            (ip, since, COMBO_IA_CONFIDENCE))]
         return rows
 
     # -- triagem por IA ---------------------------------------------------------------

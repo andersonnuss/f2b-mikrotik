@@ -333,3 +333,7 @@ dialog.wide { width: min(760px, calc(100vw - 32px)); }
 #httplogs-box td.mono { word-break: break-all; min-width: 160px; }
 #ai-test-result ul.checks { margin: 6px 0 0; padding-left: 18px; }
 #ai-runs pre.code { max-height: 220px; overflow: auto; }
+.combo-sentence { margin: 12px 0 4px; padding: 10px 12px; border-radius: 6px; background: var(--info-bg); color: var(--info); font-size: 13px; }
+.combo-sentence:empty { display: none; }
+.combo-warn { font-size: 12px; color: var(--bad); min-height: 16px; }
+#combo-grid td.center, #combo-grid th.center { text-align: center; }

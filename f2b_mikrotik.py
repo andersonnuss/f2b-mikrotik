@@ -59,7 +59,7 @@ import f2b_http
 import f2b_sources
 import f2b_store
 
-__version__ = "2.7.0"
+__version__ = "2.8.0"
 
 log = logging.getLogger("f2b-mikrotik")
 
@@ -778,18 +778,62 @@ class Agent:
             return
         log.info("ATAQUE WEB [%s] %s: %s - %s %s -> %s (%s)", det["server"], det["ip"], det["rule"], det["method"],
                  det["path"][:120], det["status"], det["reason"])
-        if det["action"] != "bloquear" or self.dry_run:
-            return
+        if det["action"] == "bloquear" and not self.dry_run:
+            try:
+                blk = self.store.http_block(str(entry), det["rule"], det["server"], self.settings, det["ts"])
+            except sqlite3.Error as e:
+                self._report_error("banco", "falha ao registrar o bloqueio de %s: %s" % (det["ip"], e))
+                return
+            if blk:
+                log.info("BLOQUEADO por ataque web: %s ate %s (%s, reincidencia %d)", blk["ip"],
+                         time.strftime("%Y-%m-%d %H:%M", time.localtime(blk["release_at"])), det["rule"], blk["cycles"])
+                self.record([(det["ts"], "ban", blk["ip"], "http:" + det["rule"], det["server"])])
+                self._sources_changed.set()
+                return
+        self.check_combos(det["ip"], det["server"])  # a regra so alerta, mas pode completar uma combinacao
+
+    def check_combos(self, ip, server):
+        """Regras combinadas: o IP juntou, dentro da janela, as deteccoes que uma regra ativa exige -> bloqueia.
+        Retorna o bloqueio criado ou None."""
         try:
-            blk = self.store.http_block(str(entry), det["rule"], det["server"], self.settings, det["ts"])
+            combos = [c for c in self.store.http_combos() if c["enabled"]]
+            entry = normalize_ip(ip)
+            if not combos or self.dry_run or entry is None or f2b_http.proxy_kind(ip) or self._whitelisted(entry) \
+                    or entry.version not in self.families:
+                return None
+            if any(r["ip"] == str(entry) for r in self.store.http_blocks_active()):
+                return None  # ja bloqueado
+            now = int(time.time())
+            terms = self.store.ip_terms(str(entry), now - max(c["window"] for c in combos))
+            hits = []
+            for combo in combos:
+                present = {rule for ts, rule in terms if ts >= now - combo["window"]}
+                if self.store.combo_matches(combo, present):
+                    hits.append((combo, present))
+            if not hits:
+                return None
+            # mais de uma atendida: vale a mais severa (maior bloqueio); as outras vao para a auditoria
+            default = f2b_store.parse_duration(self.settings["http_block_time"]) or 86400
+            combo, present = max(hits, key=lambda h: f2b_store.parse_duration(h[0]["block"]) or default)
+            # tempo proprio da regra (fixo) ou o dos ataques web (que dobra na reincidencia)
+            settings = self.settings if not combo["block"] else dict(
+                self.settings, http_block_time=combo["block"], http_block_increment=False)
+            blk = self.store.http_block(str(entry), "combo:" + combo["name"], server, settings, now)
+            if blk:
+                matched = [t for t in f2b_store.COMBO_TERMS if t in present
+                           and t in set(combo["all_rules"]) | set(combo["any_rules"])]
+                log.info("BLOQUEADO por regra combinada [%s]: %s ate %s (deteccoes: %s)", combo["name"], blk["ip"],
+                         time.strftime("%Y-%m-%d %H:%M", time.localtime(blk["release_at"])), ", ".join(matched))
+                details = {"regra": combo["name"], "deteccoes": matched, "servidor": server}
+                if len(hits) > 1:
+                    details["tambem_atendidas"] = [h[0]["name"] for h in hits if h[0] is not combo]
+                self.audit("http.combo_bloqueio", blk["ip"], details)
+                self.record([(now, "ban", blk["ip"], "http:combo:" + combo["name"], server)])
+                self._sources_changed.set()
+            return blk
         except sqlite3.Error as e:
-            self._report_error("banco", "falha ao registrar o bloqueio de %s: %s" % (det["ip"], e))
-            return
-        if blk:
-            log.info("BLOQUEADO por ataque web: %s ate %s (%s, reincidencia %d)", blk["ip"],
-                     time.strftime("%Y-%m-%d %H:%M", time.localtime(blk["release_at"])), det["rule"], blk["cycles"])
-            self.record([(det["ts"], "ban", blk["ip"], "http:" + det["rule"], det["server"])])
-            self._sources_changed.set()
+            self._report_error("banco", "falha ao avaliar as regras combinadas para %s: %s" % (ip, e))
+        return None
 
     def _http_state(self, src, error):
         key = "http:" + src["id"]
@@ -954,6 +998,9 @@ class Agent:
             rows = [dict(r, server=by_ip[r["ip"]]["server"], sample=by_ip[r["ip"]]["lines"],
                          requests=by_ip[r["ip"]]["count"]) for r in run["results"]]
             self.store.ai_add(rows, s["ai_model"])
+            for row in rows:
+                if row["verdict"] == "malicioso" and row["confidence"] >= f2b_store.COMBO_IA_CONFIDENCE:
+                    self.check_combos(row["ip"], row["server"])
             info.update(results=len(rows), cost=run["cost"], risk=run["risk"], summary=run["summary"])
             self.ai_record(trigger, run, candidates=candidates)
             bad = [r for r in rows if r["verdict"] != "legitimo"]
