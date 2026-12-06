@@ -59,7 +59,7 @@ import f2b_http
 import f2b_sources
 import f2b_store
 
-__version__ = "2.8.0"
+__version__ = "2.9.0"
 
 log = logging.getLogger("f2b-mikrotik")
 
@@ -790,46 +790,74 @@ class Agent:
                 self.record([(det["ts"], "ban", blk["ip"], "http:" + det["rule"], det["server"])])
                 self._sources_changed.set()
                 return
-        self.check_combos(det["ip"], det["server"])  # a regra so alerta, mas pode completar uma combinacao
+        self.check_combos(det["ip"], det["server"], det.get("host", ""))  # pode completar uma combinacao
 
-    def check_combos(self, ip, server):
-        """Regras combinadas: o IP juntou, dentro da janela, as deteccoes que uma regra ativa exige -> bloqueia.
-        Retorna o bloqueio criado ou None."""
+    def check_combos(self, ip, server, host=""):
+        """Regras combinadas: o IP juntou, dentro da janela, as deteccoes que uma regra exige.
+        Em observacao so registra "teria bloqueado"; em bloqueio, bloqueia (a mais severa, se varias).
+        IPs protegidos (whitelist, rede privada, Cloudflare) nunca sao bloqueados, mas a atuacao fica
+        registrada. Retorna o bloqueio criado ou None."""
         try:
-            combos = [c for c in self.store.http_combos() if c["enabled"]]
+            combos = [c for c in self.store.http_combos() if c["mode"] != "desligada"]
             entry = normalize_ip(ip)
-            if not combos or self.dry_run or entry is None or f2b_http.proxy_kind(ip) or self._whitelisted(entry) \
-                    or entry.version not in self.families:
+            if not combos or entry is None:
                 return None
-            if any(r["ip"] == str(entry) for r in self.store.http_blocks_active()):
+            key = str(entry)
+            if any(r["ip"] == key for r in self.store.http_blocks_active()):
                 return None  # ja bloqueado
+            protected = f2b_http.proxy_kind(ip) or ("whitelist" if self._whitelisted(entry) else None) \
+                or (None if entry.version in self.families else "IPv6 desativado")
             now = int(time.time())
-            terms = self.store.ip_terms(str(entry), now - max(c["window"] for c in combos))
+            terms = self.store.ip_terms(key, now - max(c["window"] for c in combos))
             hits = []
             for combo in combos:
                 present = {rule for ts, rule in terms if ts >= now - combo["window"]}
                 if self.store.combo_matches(combo, present):
-                    hits.append((combo, present))
+                    hits.append((combo, [t for t in f2b_store.COMBO_TERMS if t in present
+                                         and t in set(combo["all_rules"]) | set(combo["any_rules"])]))
             if not hits:
                 return None
-            # mais de uma atendida: vale a mais severa (maior bloqueio); as outras vao para a auditoria
-            default = f2b_store.parse_duration(self.settings["http_block_time"]) or 86400
-            combo, present = max(hits, key=lambda h: f2b_store.parse_duration(h[0]["block"]) or default)
-            # tempo proprio da regra (fixo) ou o dos ataques web (que dobra na reincidencia)
-            settings = self.settings if not combo["block"] else dict(
-                self.settings, http_block_time=combo["block"], http_block_increment=False)
-            blk = self.store.http_block(str(entry), "combo:" + combo["name"], server, settings, now)
-            if blk:
-                matched = [t for t in f2b_store.COMBO_TERMS if t in present
-                           and t in set(combo["all_rules"]) | set(combo["any_rules"])]
-                log.info("BLOQUEADO por regra combinada [%s]: %s ate %s (deteccoes: %s)", combo["name"], blk["ip"],
-                         time.strftime("%Y-%m-%d %H:%M", time.localtime(blk["release_at"])), ", ".join(matched))
-                details = {"regra": combo["name"], "deteccoes": matched, "servidor": server}
-                if len(hits) > 1:
-                    details["tambem_atendidas"] = [h[0]["name"] for h in hits if h[0] is not combo]
-                self.audit("http.combo_bloqueio", blk["ip"], details)
-                self.record([(now, "ban", blk["ip"], "http:combo:" + combo["name"], server)])
-                self._sources_changed.set()
+            blk = chosen = None
+            blockers = [h for h in hits if h[0]["mode"] == "bloquear"]
+            if blockers and not protected and not self.dry_run:
+                # mais de uma em bloqueio: vale a mais severa (maior tempo); as outras vao para a auditoria
+                default = f2b_store.parse_duration(self.settings["http_block_time"]) or 86400
+                chosen = max(blockers, key=lambda h: f2b_store.parse_duration(h[0]["block"]) or default)
+                combo, matched = chosen
+                # tempo proprio da regra (fixo) ou o dos ataques web (que dobra na reincidencia)
+                settings = self.settings if not combo["block"] else dict(
+                    self.settings, http_block_time=combo["block"], http_block_increment=False)
+                blk = self.store.http_block(key, "combo:" + combo["name"], server, settings, now)
+                if blk:
+                    log.info("BLOQUEADO por regra combinada [%s]: %s ate %s (deteccoes: %s)", combo["name"], key,
+                             time.strftime("%Y-%m-%d %H:%M", time.localtime(blk["release_at"])), ", ".join(matched))
+                    details = {"regra": combo["name"], "deteccoes": matched, "servidor": server}
+                    others = [h[0]["name"] for h in blockers if h is not chosen]
+                    if others:
+                        details["tambem_atendidas"] = others
+                    self.audit("http.combo_bloqueio", key, details)
+                    self.record([(now, "ban", key, "http:combo:" + combo["name"], server)])
+                    self._sources_changed.set()
+            for combo, matched in hits:
+                if chosen is not None and combo["mode"] == "bloquear" and combo is not chosen[0]:
+                    continue  # outra regra em bloqueio ja agiu (registrada na auditoria)
+                if chosen is not None and combo is chosen[0]:
+                    if not blk:
+                        continue
+                    outcome, reason = "bloqueado", ""
+                elif protected:
+                    outcome, reason = "protegido", protected
+                else:
+                    outcome, reason = "observado", "modo observacao" if combo["mode"] == "observar" else "dry-run"
+                    if self.store.combo_hit_recent(key, combo["id"], now - combo["window"]):
+                        continue  # uma atuacao por IP e regra a cada janela
+                    log.info("OBSERVACAO regra combinada [%s]: %s teria sido bloqueado (deteccoes: %s)",
+                             combo["name"], key, ", ".join(matched))
+                if outcome == "protegido" and self.store.combo_hit_recent(key, combo["id"], now - combo["window"]):
+                    continue
+                self.store.combo_hit_add({"ts": now, "ip": key, "combo_id": combo["id"], "combo_name": combo["name"],
+                                          "outcome": outcome, "reason": reason, "rules": matched, "server": server,
+                                          "host": host})
             return blk
         except sqlite3.Error as e:
             self._report_error("banco", "falha ao avaliar as regras combinadas para %s: %s" % (ip, e))

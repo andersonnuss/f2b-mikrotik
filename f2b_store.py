@@ -86,6 +86,8 @@ COMBO_TERMS = ("sondagem", "injecao", "scanner", "erros", "login", "malformada",
 COMBO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 COMBO_WINDOWS = (3600, 6 * 3600, 86400)
 COMBO_IA_CONFIDENCE = 90  # "ia" = a triagem deu malicioso com pelo menos esta confianca
+# desligada: nao avalia; observar: registra "teria bloqueado" sem bloquear; bloquear: bloqueia
+COMBO_MODES = ("desligada", "observar", "bloquear")
 COMBO_SUGGESTIONS = [  # cadastradas inativas na primeira vez, para simular e ligar
     ("varredura-exploracao", ["sondagem", "injecao"], []),
     ("exploracao-ruidosa", ["injecao"], ["malformada", "erros"]),
@@ -232,7 +234,13 @@ class ConfigStore:
             CREATE TABLE IF NOT EXISTS http_combos (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 all_rules TEXT NOT NULL DEFAULT '', any_rules TEXT NOT NULL DEFAULT '', window INTEGER NOT NULL,
                 block TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 0, created_at INTEGER, created_by TEXT,
-                updated_at INTEGER, updated_by TEXT);
+                updated_at INTEGER, updated_by TEXT, mode TEXT NOT NULL DEFAULT 'desligada');
+            CREATE TABLE IF NOT EXISTS combo_hits (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                ip TEXT NOT NULL, combo_id TEXT NOT NULL, combo_name TEXT NOT NULL, outcome TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '', rules TEXT NOT NULL DEFAULT '', server TEXT NOT NULL DEFAULT '',
+                host TEXT NOT NULL DEFAULT '');
+            CREATE INDEX IF NOT EXISTS combo_hits_ts ON combo_hits (ts);
+            CREATE INDEX IF NOT EXISTS combo_hits_ip ON combo_hits (ip, combo_id);
             CREATE TABLE IF NOT EXISTS http_blocks (ip TEXT PRIMARY KEY, rule TEXT NOT NULL, server TEXT NOT NULL,
                 created_at INTEGER, last_at INTEGER, release_at INTEGER, cycles INTEGER NOT NULL DEFAULT 1,
                 ended INTEGER NOT NULL DEFAULT 0, released_by TEXT, released_at INTEGER);
@@ -244,6 +252,13 @@ class ConfigStore:
             except sqlite3.OperationalError:
                 pass  # o agente e o painel sobem juntos: o outro processo ja incluiu a coluna
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users (email) WHERE email IS NOT NULL")
+        # 2.9: modo das regras combinadas (antes: ativa = bloquear, inativa = desligada)
+        if "mode" not in [r[1] for r in self.db.execute("PRAGMA table_info(http_combos)")]:
+            try:
+                self.db.execute("ALTER TABLE http_combos ADD COLUMN mode TEXT NOT NULL DEFAULT 'desligada'")
+                self.db.execute("UPDATE http_combos SET mode = CASE WHEN enabled = 1 THEN 'bloquear' ELSE 'desligada' END")
+            except sqlite3.OperationalError:
+                pass  # o outro processo ja migrou
         self._seed_combos()
         # 2.7: site (Host) pedido nas deteccoes de ataques web
         if "host" not in [r[1] for r in self.db.execute("PRAGMA table_info(http_detections)")]:
@@ -802,6 +817,7 @@ class ConfigStore:
     def http_purge(self, days):
         with self.lock:
             self.db.execute("DELETE FROM ai_runs WHERE ts < ?", (now() - days * 86400,))
+            self.db.execute("DELETE FROM combo_hits WHERE ts < ?", (now() - days * 86400,))
             self.db.execute("DELETE FROM ai_verdicts WHERE ts < ?", (now() - days * 86400,))
             return self.db.execute("DELETE FROM http_detections WHERE ts < ?", (now() - days * 86400,)).rowcount
 
@@ -856,19 +872,19 @@ class ConfigStore:
 
     # -- regras combinadas ---------------------------------------------------------------
     def _seed_combos(self):
-        """Primeira vez: cadastra as sugestoes inativas (apagadas depois, nao voltam)."""
+        """Primeira vez: cadastra as sugestoes em observacao (apagadas depois, nao voltam)."""
         with self._tx(immediate=True) as db:
             if db.execute("SELECT 1 FROM meta WHERE key = 'combos_seeded'").fetchone():
                 return
             for name, all_r, any_r in COMBO_SUGGESTIONS:
                 db.execute("INSERT OR IGNORE INTO http_combos (id, name, all_rules, any_rules, window, block, enabled, "
-                           "created_at, created_by, updated_at, updated_by) VALUES (?, ?, ?, ?, 3600, '', 0, ?, "
-                           "'sugestao', ?, 'sugestao')",
+                           "created_at, created_by, updated_at, updated_by, mode) VALUES (?, ?, ?, ?, 3600, '', 1, ?, "
+                           "'sugestao', ?, 'sugestao', 'observar')",
                            (secrets.token_hex(4), name, ",".join(all_r), ",".join(any_r), now(), now()))
             db.execute("INSERT INTO meta VALUES ('combos_seeded', ?)", (str(now()),))
 
     def http_combos(self):
-        return [dict(r, enabled=bool(r["enabled"]), all_rules=[x for x in r["all_rules"].split(",") if x],
+        return [dict(r, enabled=r["mode"] != "desligada", all_rules=[x for x in r["all_rules"].split(",") if x],
                      any_rules=[x for x in r["any_rules"].split(",") if x])
                 for r in self.query("SELECT * FROM http_combos ORDER BY created_at, rowid")]
 
@@ -910,23 +926,29 @@ class ConfigStore:
         block = str(data.get("block", current["block"] if current else "") or "").strip()
         if block and (not DURATION_RE.match(block) or not parse_duration(block)):
             raise StoreError("tempo de bloqueio invalido")
-        enabled = bool(data.get("enabled", current["enabled"] if current else True))
+        mode = data.get("mode")
+        if mode is None and "enabled" in data:  # compatibilidade: ativa = bloquear, inativa = desligada
+            mode = "bloquear" if data["enabled"] else "desligada"
+        if mode is None:
+            mode = current["mode"] if current else "observar"  # regra nova comeca so observando
+        if mode not in COMBO_MODES:
+            raise StoreError("modo invalido (desligada, observar ou bloquear)")
         return dict(id=current["id"] if current else secrets.token_hex(4), name=name, all_rules=all_r, any_rules=any_r,
-                    window=window, block=block, enabled=enabled)
+                    window=window, block=block, mode=mode, enabled=mode != "desligada")
 
     def save_combo(self, combo, actor, ip="", created=False):
         before = None if created else self.get_combo(combo["id"])
         row = (combo["name"], ",".join(combo["all_rules"]), ",".join(combo["any_rules"]), combo["window"], combo["block"],
-               int(combo["enabled"]), now(), actor)
+               int(combo["mode"] != "desligada"), combo["mode"], now(), actor)
         with self._tx() as db:
             if created:
-                db.execute("INSERT INTO http_combos (name, all_rules, any_rules, window, block, enabled, updated_at, "
-                           "updated_by, id, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                db.execute("INSERT INTO http_combos (name, all_rules, any_rules, window, block, enabled, mode, updated_at, "
+                           "updated_by, id, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            row + (combo["id"], now(), actor))
             else:
-                db.execute("UPDATE http_combos SET name=?, all_rules=?, any_rules=?, window=?, block=?, enabled=?, "
+                db.execute("UPDATE http_combos SET name=?, all_rules=?, any_rules=?, window=?, block=?, enabled=?, mode=?, "
                            "updated_at=?, updated_by=? WHERE id=?", row + (combo["id"],))
-        fields = ("name", "all_rules", "any_rules", "window", "block", "enabled")
+        fields = ("name", "all_rules", "any_rules", "window", "block", "mode")
         if created:
             self.audit(actor, "http.combo_criada", combo["name"], {k: combo[k] for k in fields if k != "name"}, ip)
         else:
@@ -940,6 +962,26 @@ class ConfigStore:
             db.execute("DELETE FROM http_combos WHERE id = ?", (cid,))
         self.audit(actor, "http.combo_removida", combo["name"], None, ip)
         return combo
+
+    def combo_hit_add(self, hit):
+        """Registro das atuacoes: bloqueado, observado (teria bloqueado) ou protegido."""
+        with self.lock:
+            self.db.execute("INSERT INTO combo_hits (ts, ip, combo_id, combo_name, outcome, reason, rules, server, host) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (hit.get("ts") or now(), hit["ip"], hit["combo_id"], hit["combo_name"], hit["outcome"],
+                             hit.get("reason", ""), ",".join(hit.get("rules", [])), hit.get("server", ""),
+                             hit.get("host", "")))
+
+    def combo_hit_recent(self, ip, combo_id, since):
+        """Ja ha registro desta regra para este IP na janela? (evita repetir a cada deteccao)"""
+        return bool(self.query("SELECT 1 FROM combo_hits WHERE ip = ? AND combo_id = ? AND ts >= ? LIMIT 1",
+                               (ip, combo_id, since)))
+
+    def combo_hits(self, since, limit=200):
+        rows = self.query("SELECT * FROM combo_hits WHERE ts >= ? ORDER BY id DESC LIMIT ?", (since, limit))
+        for r in rows:
+            r["rules"] = [x for x in r["rules"].split(",") if x]
+        return rows
 
     @staticmethod
     def combo_matches(combo, present):

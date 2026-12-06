@@ -210,6 +210,10 @@
           </div>
       </div>
       <div class="card mt">
+        <h2>Regras combinadas: atuações <span class="muted small">(bloqueou, teria bloqueado em observação, ou IP protegido)</span></h2>
+        <div class="table-wrap"><table class="table" id="combo-hits"></table></div>
+      </div>
+      <div class="card mt">
         <div class="chart-head"><h2>Triagem por IA <span class="muted small">(sugestões: a IA não bloqueia sozinha)</span></h2>
           <div class="actions">
             <button class="btn small" type="button" id="ai-test" data-role="admin" title="manda ao claude uma amostra conhecida e confere a resposta">Testar a IA</button>
@@ -525,7 +529,11 @@
           <option value="7d">7 dias</option>
           <option value="30d">30 dias</option>
         </select></label>
-        <label class="check-inline"><input type="checkbox" name="enabled" checked> ativa</label>
+        <label>Modo<select name="mode">
+          <option value="observar">observação: só registra o que teria bloqueado</option>
+          <option value="bloquear">bloqueio: bloqueia nos MikroTiks</option>
+          <option value="desligada">desligada</option>
+        </select></label>
       </div>
       <div class="table-wrap mt"><table class="table" id="combo-grid"></table></div>
       <div id="combo-sentence" class="combo-sentence"></div>

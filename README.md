@@ -115,17 +115,41 @@ O painel mostra a frase que a combinação forma. Por exemplo:
 Cada regra combinada tem ainda:
 - **janela:** em quanto tempo as detecções precisam acontecer (1 h, 6 h ou 24 h);
 - **tempo de bloqueio:** o tempo dos ataques web, que dobra na reincidência, ou um fixo (24 h, 7 dias, 30 dias);
-- **ativa ou inativa.**
+- **modo**, como explicado a seguir.
+
+**Modos:**
+
+| Modo | O que faz |
+|---|---|
+| **observação** | avalia normalmente e registra "**teria bloqueado**" (o IP, as detecções, o site e o servidor), mas **não bloqueia**. É o modo das regras novas e das sugestões. |
+| **bloqueio** | bloqueia nos MikroTiks. |
+| **desligada** | não é avaliada. |
+
+O modo é trocado direto na lista, e passar para bloqueio pede confirmação. O caminho recomendado:
+1. Deixe a regra em observação por alguns dias.
+2. Confira as atuações.
+3. Só então passe para bloqueio.
+
+Assim você sabe se a regra atuaria sem correr o risco de ser bloqueado durante os seus próprios testes.
+
+**Atuações**, na aba Ataques web: cada vez que uma regra combinada é atendida, fica registrado o resultado:
+- **bloqueado**;
+- **teria bloqueado**: a regra está em observação;
+- **protegido**: o IP está na whitelist, numa rede privada ou é da Cloudflare, e nunca é bloqueado, em nenhum modo.
+
+Uma regra registra cada IP no máximo uma vez por janela. A lista de regras mostra quantos IPs cada uma bloqueou, teria bloqueado ou protegeu nas últimas 24 h.
+
+**Para os seus testes de segurança**, ponha o IP ou a rede de onde você testa na whitelist. As regras continuam avaliando, e a atuação aparece como **protegido**, o que mostra que a regra pegaria o ataque, sem bloquear você.
 
 Regras para saber:
 - **Validações:** a combinação precisa de pelo menos duas condições (para uma só, use a ação da própria regra) e não pode ser só a IA.
 - **Termo "IA: malicioso":** o IP recebeu "malicioso" da triagem por IA com 90% ou mais de confiança. Ele só vale junto de outra regra.
 - **Simular últimos 7 dias:** antes de salvar, mostra quais IPs teriam sido bloqueados, com o site (Host), as detecções na janela e se o IP é protegido (whitelist, rede privada, Cloudflare) ou já está bloqueado. A simulação não bloqueia nada.
-- **Várias regras ao mesmo tempo:** você cria quantas quiser, e todas as ativas valem juntas. A cada detecção, o agente testa o IP contra cada uma. Se mais de uma for atendida, vale a **mais severa** (maior tempo de bloqueio), e as outras ficam registradas na auditoria.
+- **Várias regras ao mesmo tempo:** você cria quantas quiser, e todas as que não estão desligadas valem juntas. A cada detecção, o agente testa o IP contra cada uma. Se mais de uma em bloqueio for atendida, vale a **mais severa** (maior tempo de bloqueio), e as outras ficam registradas na auditoria. As que estão em observação registram a sua atuação normalmente.
 - **No bloqueio:** aparece como `http:combo:<nome>` na tabela principal e na aba Ataques web. A auditoria (`http.combo_bloqueio`) registra quais detecções dispararam.
 - **Regra desligada não conta:** uma regra individual em "desligada" não gera detecções e nunca completa uma combinação. O editor avisa.
 
-Na primeira vez, já vêm cadastradas, **inativas**, cinco sugestões para simular e ligar: `varredura-exploracao` (sondagem E injeção), `exploracao-ruidosa` (injeção E (malformada OU erros)), `scanner-ativo` (scanner E (sondagem OU injeção)), `forca-bruta-reconhecimento` (login E (sondagem OU scanner)) e `varredura-completa` (sondagem E injeção E erros).
+Na primeira vez, já vêm cadastradas, **em observação**, cinco sugestões. Em quem atualiza da 2.8, as regras que estavam ativas ficam em bloqueio e as inativas, desligadas. As sugestões são: `varredura-exploracao` (sondagem E injeção), `exploracao-ruidosa` (injeção E (malformada OU erros)), `scanner-ativo` (scanner E (sondagem OU injeção)), `forca-bruta-reconhecimento` (login E (sondagem OU scanner)) e `varredura-completa` (sondagem E injeção E erros).
 
 **Nunca bloqueados automaticamente:** IPs da whitelist, redes privadas e as redes da **Cloudflare**. A detecção é registrada com o motivo, por exemplo "não bloqueado: cloudflare".
 
@@ -361,7 +385,7 @@ Tudo fica registrado com data e hora, usuário, IP de origem, ação, alvo e det
 | Roteadores | `roteador.criado` / `alterado` / `removido` / `limpeza_falhou` |
 | Fontes | `fonte.criada` / `alterada` / `removida` / `chave_esquecida` |
 | Ataques web | `http.bloqueio` (regra, servidor, reincidência), `http.liberado`, `http.expirado`, `http.descoberta` |
-| Regras combinadas | `http.combo_criada` / `alterada` / `removida`, `http.combo_bloqueio` (regra, detecções, outras atendidas) |
+| Regras combinadas | `http.combo_criada` / `alterada` (inclusive a troca de modo) / `removida`, `http.combo_bloqueio` (regra, detecções, outras atendidas) |
 | Triagem por IA | `ia.triagem` (IPs enviados, maliciosos e risco), `ia.rodar`, `ia.teste`, `ia.bloqueado`, `ia.descartado` |
 | Listas | `blacklist.incluido` (com `origem: reincidentes` na importação) / `removido` / `expirado`, `whitelist.incluido` / `removido` |
 | Operação | `fail2ban.unban` (com `ignorado_nas_fontes`), `retencao.iniciada` / `liberada` / `expirada`, `auditoria.exportada`, `bloqueios.exportados` |

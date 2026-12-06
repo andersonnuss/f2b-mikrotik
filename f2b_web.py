@@ -917,6 +917,7 @@ class Panel:
             "detections": detections, "top_ips": top, "blocks": blocks, "servers": servers, "server_names": names,
             "proxy_suspects": sorted({r["ip"] for r in detections + top if r["proxy"] in ("cloudflare", "privado")}),
             "ai": self.ai_info(since),
+            "combo_hits": [dict(h, country=self.country(h["ip"])) for h in self.store.combo_hits(since)],
         }
 
     # -- logs HTTP desta maquina: descobertos no nginx, extras e ignorados ----------------
@@ -962,7 +963,16 @@ class Panel:
                 "terms": [{"name": t, "label": labels[t],
                            "action": self.agent.settings.get("http_rule_" + t, "") if t != "ia" else ""}
                           for t in f2b_store.COMBO_TERMS],
-                "windows": list(f2b_store.COMBO_WINDOWS), "ai_enabled": bool(self.agent.settings["ai_enabled"])}
+                "windows": list(f2b_store.COMBO_WINDOWS), "ai_enabled": bool(self.agent.settings["ai_enabled"]),
+                "modes": list(f2b_store.COMBO_MODES), "hits_24h": self.combo_hit_counts(int(time.time()) - 86400)}
+
+    def combo_hit_counts(self, since):
+        """{combo_id: {"bloqueado": n, "observado": n, "protegido": n}} (IPs distintos)."""
+        out = {}
+        for r in self.store.query("SELECT combo_id, outcome, COUNT(DISTINCT ip) AS n FROM combo_hits WHERE ts >= ? "
+                                  "GROUP BY combo_id, outcome", (since,)):
+            out.setdefault(r["combo_id"], {})[r["outcome"]] = r["n"]
+        return out
 
     def combo_create(self, data, who, ip):
         with self.write_lock:

@@ -947,6 +947,17 @@ function renderHttp() {
         <td><span class="st ${cls}">${esc(label)}</span></td><td class="num">${r.count}</td><td class="num">${r.ips}</td></tr>`;
     }).join("") + "</tbody>";
   renderAi(d.ai);
+  $("#combo-hits").innerHTML = d.combo_hits.length
+    ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>regra combinada</th><th>resultado</th><th>detecções na janela</th><th>site (Host)</th><th>servidor</th></tr></thead><tbody>"
+      + d.combo_hits.map((h) => {
+        const [cls, label] = OUTCOME_VIEW[h.outcome] || ["", h.outcome];
+        return `<tr><td class="nowrap small">${fmtTs(h.ts)}</td><td>${ipCell(h.ip, null)}</td><td class="nowrap">${countryLabel(h.country)}</td>
+          <td><strong>${esc(h.combo_name)}</strong></td>
+          <td class="nowrap"><span class="st ${cls}">${esc(label)}</span>${h.outcome === "protegido" ? ` <span class="muted small">${esc(h.reason)}</span>` : ""}</td>
+          <td class="small">${h.rules.map((r) => `<span class="pill">${esc(r)}</span>`).join(" ")}</td>
+          <td class="mono small">${h.host ? esc(h.host) : '<span class="muted">—</span>'}</td><td class="small">${esc(h.server)}</td></tr>`;
+      }).join("") + "</tbody>"
+    : '<tbody><tr><td class="empty">nenhuma regra combinada atuou no período</td></tr></tbody>';
 
   $("#http-servers").innerHTML = d.servers.length ? `<div class="table-wrap"><table class="table"><tbody>${d.servers.map((x) => {
     const h = x.health;
@@ -1520,6 +1531,8 @@ const cform = $("#combo-form");
 const CF = (n) => cform.elements.namedItem(n);
 const WINDOW_LABEL = { 3600: "1 hora", 21600: "6 horas", 86400: "24 horas" };
 const BLOCK_LABEL = { "": "tempo padrão", "24h": "24 horas", "7d": "7 dias", "30d": "30 dias" };
+const MODE_LABEL = { desligada: "desligada", observar: "observação", bloquear: "bloqueio" };
+const OUTCOME_VIEW = { bloqueado: ["st-bad", "bloqueado"], observado: ["st-warn", "teria bloqueado"], protegido: ["st-info", "protegido"] };
 
 function termLabel(t) {
   const x = combosData && combosData.terms.find((y) => y.name === t);
@@ -1544,14 +1557,21 @@ async function loadCombos() {
 function renderCombos() {
   const list = combosData.combos;
   $("#combos-table").innerHTML = list.length
-    ? "<thead><tr><th>nome</th><th>condição</th><th>janela</th><th>bloqueio</th><th>situação</th><th></th></tr></thead><tbody>"
+    ? "<thead><tr><th>nome</th><th>condição</th><th>janela</th><th>bloqueio</th><th>modo</th><th>últimas 24 h</th><th></th></tr></thead><tbody>"
       + list.map((c) => `<tr><td><strong>${esc(c.name)}</strong>${c.created_by === "sugestao" && c.updated_by === "sugestao" ? ' <span class="pill">sugestão</span>' : ""}</td>
         <td class="small">${esc(comboSentence(c.all_rules, c.any_rules))}</td>
         <td class="nowrap small">${WINDOW_LABEL[c.window] || `${c.window} s`}</td>
         <td class="nowrap small">${esc(BLOCK_LABEL[c.block] || c.block)}</td>
-        <td><label class="check-inline small"><input type="checkbox" data-combo-toggle="${esc(c.id)}" ${c.enabled ? "checked" : ""}> ${c.enabled ? '<span class="st st-ok">ativa</span>' : '<span class="st st-muted">inativa</span>'}</label></td>
+        <td><select data-combo-mode="${esc(c.id)}" class="mode-${c.mode}">${combosData.modes.map((m) => `<option value="${m}" ${m === c.mode ? "selected" : ""}>${MODE_LABEL[m]}</option>`).join("")}</select></td>
+        <td class="small">${hitsSummary(combosData.hits_24h[c.id])}</td>
         <td><button type="button" class="btn small" data-combo-edit="${esc(c.id)}">Editar</button></td></tr>`).join("") + "</tbody>"
     : '<tbody><tr><td class="empty">nenhuma regra combinada: use + Nova regra</td></tr></tbody>';
+}
+
+function hitsSummary(h) {
+  if (!h) return '<span class="muted">nenhuma atuação</span>';
+  return ["bloqueado", "observado", "protegido"].filter((k) => h[k])
+    .map((k) => `<span class="st ${OUTCOME_VIEW[k][0]}">${h[k]} ${esc(OUTCOME_VIEW[k][1])}</span>`).join(" ");
 }
 
 function renderComboGrid() {
@@ -1584,8 +1604,10 @@ function comboProblem(all, any) {
 function syncCombo() {
   const { all, any } = comboSel();
   const win = WINDOW_LABEL[CF("window").value];
+  const mode = CF("mode").value;
+  const verb = mode === "bloquear" ? "Bloqueia" : (mode === "observar" ? "Registra (sem bloquear)" : "Desligada: não avalia");
   $("#combo-sentence").innerHTML = all.length || any.length
-    ? `Bloqueia o IP que, em ${esc(win)}, tiver: <strong>${esc(comboSentence(all, any))}</strong>` : "";
+    ? `${verb} o IP que, em ${esc(win)}, tiver: <strong>${esc(comboSentence(all, any))}</strong>` : "";
   $("#combo-warn").textContent = comboProblem(all, any);
   $("#combo-sim").innerHTML = "";
 }
@@ -1600,10 +1622,10 @@ function openComboDialog(c) {
     CF("name").value = c.name;
     CF("window").value = String(c.window);
     CF("block").value = c.block;
-    CF("enabled").checked = c.enabled;
+    CF("mode").value = c.mode;
   } else {
     CF("window").value = "3600";
-    CF("enabled").checked = true;
+    CF("mode").value = "observar";  // regra nova comeca so observando
   }
   $("#combo-dialog-title").textContent = c ? `Editar ${c.name}` : "Nova regra combinada";
   $("#combo-delete").hidden = !c;
@@ -1615,12 +1637,13 @@ function openComboDialog(c) {
 function comboBody() {
   const { all, any } = comboSel();
   return { name: CF("name").value.trim(), all_rules: all, any_rules: any, window: Number(CF("window").value),
-    block: CF("block").value, enabled: CF("enabled").checked };
+    block: CF("block").value, mode: CF("mode").value };
 }
 
 $("#combo-add").addEventListener("click", () => openComboDialog(null));
 $("#combo-cancel").addEventListener("click", () => cdlg.close());
 CF("window").addEventListener("change", syncCombo);
+CF("mode").addEventListener("change", syncCombo);
 $("#combo-grid").addEventListener("change", (ev) => {
   const cb = ev.target.closest("[data-term]");
   if (!cb) return;
@@ -1633,12 +1656,16 @@ $("#combos-table").addEventListener("click", (ev) => {
   if (b) openComboDialog(combosData.combos.find((c) => c.id === b.dataset.comboEdit));
 });
 $("#combos-table").addEventListener("change", async (ev) => {
-  const cb = ev.target.closest("[data-combo-toggle]");
-  if (!cb) return;
-  const c = combosData.combos.find((x) => x.id === cb.dataset.comboToggle);
+  const sel = ev.target.closest("[data-combo-mode]");
+  if (!sel) return;
+  const c = combosData.combos.find((x) => x.id === sel.dataset.comboMode);
+  if (sel.value === "bloquear" && !confirm(`Passar ${c.name} para bloqueio?\n\nA partir de agora, os IPs que atenderem a regra são bloqueados nos MikroTiks. Confira antes, nas atuações em observação, se não há falso positivo.`)) {
+    sel.value = c.mode;
+    return;
+  }
   try {
-    await api(`/api/http/combos/${c.id}`, { method: "PUT", body: { enabled: cb.checked } });
-    toast(`Regra ${c.name} ${cb.checked ? "ativada" : "desativada"}.`);
+    await api(`/api/http/combos/${c.id}`, { method: "PUT", body: { mode: sel.value } });
+    toast(`Regra ${c.name}: ${MODE_LABEL[sel.value]}.`);
   } catch (e) {
     toast(e.message, "bad");
   }
@@ -1676,7 +1703,7 @@ cform.addEventListener("submit", async (ev) => {
     if (editingCombo) await api(`/api/http/combos/${editingCombo.id}`, { method: "PUT", body });
     else await api("/api/http/combos", { method: "POST", body });
     cdlg.close();
-    toast(`Regra combinada ${body.name} salva${body.enabled ? " e ativa" : " (inativa)"}.`);
+    toast(`Regra combinada ${body.name} salva (${MODE_LABEL[body.mode]}).`);
     loadCombos();
   } catch (e) {
     $("#combo-warn").textContent = e.message;
