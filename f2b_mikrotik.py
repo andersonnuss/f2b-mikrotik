@@ -59,7 +59,7 @@ import f2b_http
 import f2b_sources
 import f2b_store
 
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 
 log = logging.getLogger("f2b-mikrotik")
 
@@ -871,7 +871,56 @@ class Agent:
             time.sleep(1)
 
     # -- triagem por IA ---------------------------------------------------------------
-    def ai_round(self):
+    def ai_api_key(self):
+        if not self.ai_key_file:
+            return ""
+        try:
+            with open(self.ai_key_file, encoding="utf-8") as fh:
+                return fh.read().strip()
+        except OSError as e:
+            raise f2b_ai.AiError("nao foi possivel ler [ai] api_key_file: %s" % e)
+
+    def ai_record(self, trigger, run=None, error=None, candidates=(), raw=""):
+        """Registro da IA (banco e log do agente): o que foi enviado e o que o claude respondeu."""
+        s = self.settings
+        results = (run or {}).get("results", [])
+        row = {"trigger": trigger, "model": s["ai_model"], "ok": error is None, "sent": len(candidates),
+               "results": len(results), "malicious": sum(1 for r in results if r["verdict"] == "malicioso"),
+               "suspicious": sum(1 for r in results if r["verdict"] == "suspeito"),
+               "risk": (run or {}).get("risk", ""), "summary": (run or {}).get("summary", ""),
+               "error": str(error or ""), "duration_ms": (run or {}).get("duration_ms"),
+               "cost": (run or {}).get("cost"), "raw": (run or {}).get("raw", raw),
+               "ips": [c["ip"] for c in candidates]}
+        try:
+            self.store.ai_run_add(row)
+        except sqlite3.Error as e:
+            self._report_error("banco", "falha ao gravar o registro da IA: %s" % e)
+        if error is not None:
+            log.warning("IA [%s]: falhou: %s", trigger, error)
+        elif candidates:
+            log.info("IA [%s]: risco %s, %d IP(s) enviados, %d malicioso(s), %d suspeito(s), %.1f s%s - %s", trigger,
+                     row["risk"] or "?", row["sent"], row["malicious"], row["suspicious"],
+                     (row["duration_ms"] or 0) / 1000.0,
+                     (", US$ %.4f" % row["cost"]) if isinstance(row["cost"], (int, float)) else "", row["summary"])
+        return row
+
+    def ai_test(self, trigger="teste"):
+        """Valida o claude com a amostra conhecida (f2b_ai.CANARY) e grava no registro."""
+        s = self.settings
+        try:
+            key = self.ai_api_key()
+        except f2b_ai.AiError as e:
+            result = {"ok": False, "checks": [("ler a chave de API", False, str(e))], "run": None, "error": str(e),
+                      "raw": ""}
+        else:
+            result = f2b_ai.test_cli(self.ai_cli, s["ai_model"], s["ai_budget_usd"], run_as=self.ai_run_as, api_key=key)
+        failed = [c for c in result["checks"] if not c[1]]
+        self.ai_record(trigger, result["run"], error=None if result["ok"] else "; ".join(
+            "%s: %s" % (c[0], c[2]) for c in failed), candidates=f2b_ai.CANARY, raw=result.get("raw", ""))
+        self._health("ia", "ia", "triagem por IA", None if result["run"] else result["error"])
+        return result
+
+    def ai_round(self, trigger="agendada"):
         """Uma rodada: IPs da zona cinzenta (que nenhuma regra pegou) -> claude -> sugestoes no painel."""
         s = self.settings
         since = int(time.time()) - 86400
@@ -884,28 +933,27 @@ class Agent:
                 continue  # nunca sugerimos bloquear proxy, rede privada ou whitelist
             candidates.append(c)
         candidates = candidates[:int(s["ai_max_ips"])]
-        info = {"ts": int(time.time()), "sent": len(candidates), "results": 0, "cost": None, "error": ""}
-        if candidates:
-            api_key = ""
-            if self.ai_key_file:
-                try:
-                    with open(self.ai_key_file, encoding="utf-8") as fh:
-                        api_key = fh.read().strip()
-                except OSError as e:
-                    raise f2b_ai.AiError("nao foi possivel ler [ai] api_key_file: %s" % e)
-            results, cost = f2b_ai.triage(self.ai_cli, s["ai_model"], s["ai_budget_usd"], candidates,
-                                          run_as=self.ai_run_as, api_key=api_key)
+        info = {"ts": int(time.time()), "sent": len(candidates), "results": 0, "cost": None, "error": "",
+                "risk": "", "summary": ""}
+        if not candidates:
+            self.ai_record(trigger, {"results": [], "summary": "nada a enviar: nenhum IP na zona cinzenta"})
+        else:
+            try:
+                run = f2b_ai.triage(self.ai_cli, s["ai_model"], s["ai_budget_usd"], candidates,
+                                    run_as=self.ai_run_as, api_key=self.ai_api_key())
+            except f2b_ai.AiError as e:
+                self.ai_record(trigger, None, error=e, candidates=candidates, raw=e.raw)
+                raise
             by_ip = {c["ip"]: c for c in candidates}
             rows = [dict(r, server=by_ip[r["ip"]]["server"], sample=by_ip[r["ip"]]["lines"],
-                         requests=by_ip[r["ip"]]["count"]) for r in results]
+                         requests=by_ip[r["ip"]]["count"]) for r in run["results"]]
             self.store.ai_add(rows, s["ai_model"])
-            info.update(results=len(rows), cost=cost)
+            info.update(results=len(rows), cost=run["cost"], risk=run["risk"], summary=run["summary"])
+            self.ai_record(trigger, run, candidates=candidates)
             bad = [r for r in rows if r["verdict"] != "legitimo"]
-            log.info("triagem por IA: %d IP(s) enviados, %d malicioso(s), %d suspeito(s)%s", len(candidates),
-                     sum(1 for r in bad if r["verdict"] == "malicioso"), sum(1 for r in bad if r["verdict"] == "suspeito"),
-                     (" (US$ %.4f)" % cost) if isinstance(cost, (int, float)) else "")
             self.audit("ia.triagem", "%d IP(s)" % len(candidates),
-                       {"maliciosos": [r["ip"] for r in bad if r["verdict"] == "malicioso"], "modelo": s["ai_model"]})
+                       {"maliciosos": [r["ip"] for r in bad if r["verdict"] == "malicioso"], "modelo": s["ai_model"],
+                        "risco": run["risk"]})
         self.store.set_meta("ai_last", json.dumps(info))
         return info
 
@@ -924,7 +972,7 @@ class Agent:
                 if asked:
                     self.store.set_meta("ai_run_now", "")
                 try:
-                    self.ai_round()
+                    self.ai_round("manual" if asked else "agendada")
                     self._health("ia", "ia", "triagem por IA")
                     self._clear_error("ia", "triagem por IA funcionando novamente")
                 except f2b_ai.AiError as e:
@@ -1481,6 +1529,21 @@ def reset_password(agent, username):
     print("senha de %s redefinida%s" % (username, (": " + password) if generated else ""))
 
 
+def test_ai(agent):
+    """--test-ai: valida o claude de ponta a ponta e mostra cada verificacao."""
+    print("claude: %s (modelo %s, usuario %s)" % (" ".join(agent.ai_cli), agent.settings["ai_model"],
+                                                  agent.ai_run_as or "o deste processo"))
+    print("enviando a amostra de teste (2 IPs de documentacao)...", flush=True)
+    result = agent.ai_test("teste (terminal)")
+    for name, ok, detail in result["checks"]:
+        print("  [%s] %s%s" % ("OK" if ok else "FALHOU", name, (": " + detail) if detail else ""))
+    if not result["ok"] and result.get("raw"):
+        print("resposta do claude (trecho):\n" + result["raw"][-1500:])
+    print("resultado: %s (gravado no registro da IA, aba Ataques web)" % ("claude funcionando" if result["ok"]
+                                                                          else "FALHOU"))
+    return result["ok"]
+
+
 def setup_logging(cfg, verbose):
     ag = cfg["agent"]
     level = logging.DEBUG if verbose else getattr(logging, ag.get("log_level").upper(), logging.INFO)
@@ -1520,6 +1583,8 @@ def main():
     mode.add_argument("--once", action="store_true", help="faz uma sincronizacao e sai (modo cron)")
     mode.add_argument("--test", action="store_true", help="testa fail2ban e roteador sem alterar nada")
     mode.add_argument("--flush", action="store_true", help="remove do roteador todas as entradas do agente")
+    mode.add_argument("--test-ai", action="store_true",
+                      help="testa o claude CLI da triagem por IA com uma amostra conhecida e grava no registro")
     mode.add_argument("--reset-password", metavar="USUARIO",
                       help="redefine a senha de um usuario do painel (cria como admin se nao existir); "
                            "a senha vem de F2B_NEW_PASSWORD, do teclado ou e gerada")
@@ -1536,6 +1601,8 @@ def main():
         sys.exit(0 if agent.test() else 1)
     if args.reset_password:
         return reset_password(agent, args.reset_password)
+    if args.test_ai:
+        sys.exit(0 if test_ai(agent) else 1)
 
     lock = acquire_lock(cfg["agent"].get("lockfile"))  # noqa: F841 (mantem a trava ate o fim)
 

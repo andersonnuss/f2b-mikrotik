@@ -210,6 +210,13 @@ class ConfigStore:
                 model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'sugestao', decided_by TEXT,
                 decided_at INTEGER);
             CREATE INDEX IF NOT EXISTS ai_verdicts_ts ON ai_verdicts (ts);
+            CREATE TABLE IF NOT EXISTS ai_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                trigger TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', ok INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
+                results INTEGER NOT NULL DEFAULT 0, malicious INTEGER NOT NULL DEFAULT 0,
+                suspicious INTEGER NOT NULL DEFAULT 0, risk TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '', duration_ms INTEGER, cost REAL, raw TEXT NOT NULL DEFAULT '',
+                ips TEXT NOT NULL DEFAULT '[]');
+            CREATE INDEX IF NOT EXISTS ai_runs_ts ON ai_runs (ts);
             CREATE TABLE IF NOT EXISTS http_blocks (ip TEXT PRIMARY KEY, rule TEXT NOT NULL, server TEXT NOT NULL,
                 created_at INTEGER, last_at INTEGER, release_at INTEGER, cycles INTEGER NOT NULL DEFAULT 1,
                 ended INTEGER NOT NULL DEFAULT 0, released_by TEXT, released_at INTEGER);
@@ -771,6 +778,8 @@ class ConfigStore:
 
     def http_purge(self, days):
         with self.lock:
+            self.db.execute("DELETE FROM ai_runs WHERE ts < ?", (now() - days * 86400,))
+            self.db.execute("DELETE FROM ai_verdicts WHERE ts < ?", (now() - days * 86400,))
             return self.db.execute("DELETE FROM http_detections WHERE ts < ?", (now() - days * 86400,)).rowcount
 
     @staticmethod
@@ -831,6 +840,29 @@ class ConfigStore:
                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (now(), r["ip"], r.get("server", ""), r["verdict"], r["confidence"], r.get("reason", ""),
                             json.dumps(r.get("sample", []), ensure_ascii=False), r.get("requests", 0), model))
+
+    def ai_run_add(self, run):
+        """Registro da IA: uma linha por rodada (agendada, manual ou teste), com sucesso ou erro."""
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO ai_runs (ts, trigger, model, ok, sent, results, malicious, suspicious, risk, summary, "
+                "error, duration_ms, cost, raw, ips) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (run.get("ts") or now(), run["trigger"], run.get("model", ""), int(bool(run.get("ok"))),
+                 run.get("sent", 0), run.get("results", 0), run.get("malicious", 0), run.get("suspicious", 0),
+                 run.get("risk", ""), str(run.get("summary", ""))[:800], str(run.get("error", ""))[:500],
+                 run.get("duration_ms"), run.get("cost"), str(run.get("raw", ""))[:4000],
+                 json.dumps(run.get("ips", []))))
+            return cur.lastrowid
+
+    def ai_runs(self, since, limit=100):
+        rows = self.query("SELECT * FROM ai_runs WHERE ts >= ? ORDER BY id DESC LIMIT ?", (since, limit))
+        for r in rows:
+            r["ok"] = bool(r["ok"])
+            try:
+                r["ips"] = json.loads(r["ips"])
+            except ValueError:
+                r["ips"] = []
+        return rows
 
     def ai_verdicts(self, since, limit=200):
         rows = self.query("SELECT * FROM ai_verdicts WHERE ts >= ? ORDER BY id DESC LIMIT ?", (since, limit))

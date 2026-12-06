@@ -959,9 +959,22 @@ class Panel:
         verdicts = self.store.ai_verdicts(since)
         for v in verdicts:
             v["country"] = self.country(v["ip"])
+        runs = self.store.ai_runs(since, 100)
+        tests = self.store.query("SELECT id, ts, ok FROM ai_runs WHERE trigger LIKE 'teste%' ORDER BY id DESC LIMIT 1")
+        last_test = dict(tests[0], ok=bool(tests[0]["ok"])) if tests else None
         return {"enabled": bool(s["ai_enabled"]), "model": s["ai_model"], "interval": s["ai_interval"],
                 "last": self.store.get_meta_json("ai_last", None), "pending": bool(self.store.get_meta("ai_run_now")),
-                "verdicts": verdicts}
+                "verdicts": verdicts, "runs": runs, "last_test": last_test}
+
+    def ai_test(self, who, ip):
+        """Teste do claude com a amostra conhecida, na hora (o painel tambem roda como root)."""
+        self.refresh()
+        result = self.agent.ai_test("teste (painel)")
+        self.store.audit(who, "ia.teste", "ok" if result["ok"] else "falhou",
+                         {"verificacoes": ["%s: %s" % (c[0], "ok" if c[1] else "falhou") for c in result["checks"]]}, ip)
+        run = result["run"] or {}
+        return {"ok": result["ok"], "checks": [{"name": c[0], "ok": c[1], "detail": c[2]} for c in result["checks"]],
+                "risk": run.get("risk", ""), "summary": run.get("summary", ""), "raw": result.get("raw", "")[-2000:]}
 
     def ai_run(self, who, ip):
         if not self.agent.settings.get("ai_enabled"):
@@ -1428,6 +1441,10 @@ class Handler(BaseHTTPRequestHandler):
         self._body()
         return self._json(200, self.panel.ai_run(user["username"], self.ip))
 
+    def h_ai_test(self, user, _q):
+        self._body()
+        return self._json(200, self.panel.ai_test(user["username"], self.ip))
+
     def h_ai_decide(self, user, _q):
         return self._json(200, _err(self.panel.ai_decide, self._body(), user["username"], self.ip))
 
@@ -1587,6 +1604,7 @@ ROUTES = [
     ("PUT", r"/api/http/logs", "admin", Handler.h_http_logs_put),
     ("POST", r"/api/http/logs/discover", "admin", Handler.h_http_discover),
     ("POST", r"/api/ai/run", "admin", Handler.h_ai_run),
+    ("POST", r"/api/ai/test", "admin", Handler.h_ai_test),
     ("POST", r"/api/ai/decide", "operador", Handler.h_ai_decide),
     ("GET", r"/api/sources", "admin", Handler.h_sources),
     ("POST", r"/api/sources", "admin", Handler.h_source_add),

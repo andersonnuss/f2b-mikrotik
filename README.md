@@ -120,7 +120,7 @@ Formato do log: o `combined` (ou o `main`) padrão do nginx. Se o teste mostrar 
 
 As regras pegam o que é claramente ataque. O que fica no meio do caminho vai para a triagem por IA. São os IPs com requisições estranhas que **não** dispararam nenhuma regra: erros 4xx abaixo do limite, métodos incomuns, URLs longas ou com caracteres suspeitos.
 
-Periodicamente (padrão: a cada 15 min), o agente envia ao Claude, pelo `claude` CLI em modo não interativo, até 20 desses IPs, com até 12 requisições de cada (método, caminho, status e User-Agent). O Claude classifica cada IP como **malicioso**, **suspeito** ou **legítimo**, com a confiança e o motivo. As sugestões aparecem na aba **Ataques web**, e o operador clica em **Bloquear** (o IP vai para os MikroTiks como `http:ia`, pelo tempo das regras de ataque web) ou em **Descartar**.
+Periodicamente (padrão: a cada 15 min), o agente envia ao Claude, pelo `claude` CLI em modo não interativo, até 20 desses IPs, com até 12 requisições de cada (método, caminho, status e User-Agent). O Claude classifica cada IP como **malicioso**, **suspeito** ou **legítimo**, com a confiança e o motivo, e dá o **risco geral** do lote (baixo, médio ou alto) com um resumo dos riscos de ataque observados. As sugestões aparecem na aba **Ataques web**, e o operador clica em **Bloquear** (o IP vai para os MikroTiks como `http:ia`, pelo tempo das regras de ataque web) ou em **Descartar**.
 
 Segurança:
 - **A IA nunca bloqueia, libera nem põe na whitelist sozinha.** O texto do log (URL, User-Agent) é escrito pelo atacante e poderia tentar induzir o modelo. Por isso o resultado é só uma sugestão.
@@ -140,7 +140,38 @@ Para ativar:
    - **login do Claude Code:** faça o login uma vez como o usuário `f2b-ia` (`sudo -iu f2b-ia claude`).
 3. No `config.ini`, confira `[ai] claude` (o caminho do `claude`, ex.: `/usr/local/bin/claude`) e `run_as = f2b-ia`, e reinicie o agente.
 4. Em **Configurações → Triagem por IA**, ligue a triagem e ajuste o intervalo, o número de IPs por rodada, o mínimo de requisições estranhas, o modelo (padrão `claude-opus-5-5`) e o gasto máximo por rodada.
-5. Use **Rodar agora** na aba Ataques web para testar. A linha de status mostra a última rodada: quantos IPs, quantos classificados e o custo. Se der erro (ex.: chave inválida), ele aparece ali e nos alertas da visão geral.
+5. Valide com **Testar a IA** (veja abaixo) e depois acompanhe pelo **Registro da IA**.
+
+#### Registro da IA
+Na aba Ataques web, o **Registro da IA** guarda cada rodada, seja agendada, pedida com **Rodar agora** ou um teste:
+- quando e de onde veio a rodada, e o modelo usado;
+- se deu certo ou o erro, com a resposta do claude (mesmo quando falha);
+- quantos IPs foram enviados e quais;
+- quantos o Claude achou maliciosos ou suspeitos;
+- o **risco geral e o resumo** que ele escreveu;
+- a duração e o custo.
+
+Uma rodada sem nada a enviar também aparece ("nada a enviar"), o que mostra que a triagem está rodando. As rodadas do agente vão também para o `/var/log/f2b-mikrotik.log`, com linhas `IA [agendada]: risco alto, 3 IP(s) enviados, ...`. Os testes feitos pelo painel vão para o log do painel (`journalctl -u f2b-mikrotik-web`). O registro é guardado pelos mesmos dias das detecções de ataques web.
+
+#### Como validar que o claude está funcionando
+- **No painel:** o botão **Testar a IA** (administrador) manda ao claude uma amostra fixa e conhecida. São dois IPs de documentação (RFC 5737): um que procura `.env`, tenta SQL injection, path traversal e Log4Shell, e outro que só pede um favicon que não existe. O painel mostra quatro verificações:
+  1. o claude executou, autenticou e respondeu no formato pedido (com tempo e custo);
+  2. o IP atacante foi classificado como malicioso ou suspeito;
+  3. o IP comum foi classificado como legítimo ou suspeito;
+  4. veio a avaliação de risco do lote.
+
+  O teste funciona mesmo com a triagem desligada, fica no Registro da IA, e o resultado do último teste aparece na linha de status.
+- **No terminal:**
+  ```bash
+  sudo python3 /opt/f2b-mikrotik/f2b_mikrotik.py --test-ai
+  ```
+  Mostra as mesmas verificações (`[OK]` ou `[FALHOU]`) e, se falhar, um trecho da resposta do claude. Sai com código 0 quando tudo passa, o que permite usar o comando num monitoramento.
+- **O claude sozinho, sem o f2b:** para isolar um problema de instalação ou de login, como o usuário que roda a IA:
+  ```bash
+  sudo -u f2b-ia claude -p --tools "" "responda apenas OK"
+  ```
+
+Erros comuns: `Invalid API key` ou `Please run /login` (falta autenticar: chave em `api_key_file` ou login do usuário `f2b-ia`); `nao foi possivel executar o claude` (caminho errado em `[ai] claude`); `usuario ... de [ai] run_as nao existe`.
 
 ### Nginx atrás de proxy ou CDN (Cloudflare, balanceador)
 Nesse caso, o log grava o IP do **proxy**, e não o do visitante. Bloquear esse IP derrubaria o site para todo mundo. A aba Ataques web avisa quando vê IPs de proxy. Para o log gravar o IP real, use o módulo `real_ip` do nginx (no bloco `http`):
@@ -291,7 +322,7 @@ Tudo fica registrado com data e hora, usuário, IP de origem, ação, alvo e det
 | Roteadores | `roteador.criado` / `alterado` / `removido` / `limpeza_falhou` |
 | Fontes | `fonte.criada` / `alterada` / `removida` / `chave_esquecida` |
 | Ataques web | `http.bloqueio` (regra, servidor, reincidência), `http.liberado`, `http.expirado`, `http.descoberta` |
-| Triagem por IA | `ia.triagem` (IPs enviados e maliciosos), `ia.rodar`, `ia.bloqueado`, `ia.descartado` |
+| Triagem por IA | `ia.triagem` (IPs enviados, maliciosos e risco), `ia.rodar`, `ia.teste`, `ia.bloqueado`, `ia.descartado` |
 | Listas | `blacklist.incluido` (com `origem: reincidentes` na importação) / `removido` / `expirado`, `whitelist.incluido` / `removido` |
 | Operação | `fail2ban.unban` (com `ignorado_nas_fontes`), `retencao.iniciada` / `liberada` / `expirada`, `auditoria.exportada`, `bloqueios.exportados` |
 | Agente | `agente.bloqueio` / `liberacao` (por roteador), `agente.erro`, `agente.iniciado` / `encerrado` |
@@ -364,6 +395,7 @@ Erros de partida e a migração também aparecem em `journalctl -u f2b-mikrotik`
 | `--dry-run -v` | mostra o que faria, sem alterar os roteadores |
 | `--flush` | remove de todos os roteadores as entradas criadas pelo agente |
 | `--reset-password USUARIO` | recupera o acesso ao painel |
+| `--test-ai` | testa o claude da triagem por IA com uma amostra conhecida e grava no registro |
 
 ## Remover tudo
 

@@ -331,3 +331,5 @@ dialog.wide { width: min(760px, calc(100vw - 32px)); }
 #http-detections td.ua { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #http-rules select { font-size: 13px; }
 #httplogs-box td.mono { word-break: break-all; min-width: 160px; }
+#ai-test-result ul.checks { margin: 6px 0 0; padding-left: 18px; }
+#ai-runs pre.code { max-height: 220px; overflow: auto; }

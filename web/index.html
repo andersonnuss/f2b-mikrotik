@@ -211,9 +211,17 @@
       </div>
       <div class="card mt">
         <div class="chart-head"><h2>Triagem por IA <span class="muted small">(sugestões: a IA não bloqueia sozinha)</span></h2>
-          <button class="btn small" type="button" id="ai-run" data-role="admin">Rodar agora</button></div>
+          <div class="actions">
+            <button class="btn small" type="button" id="ai-test" data-role="admin" title="manda ao claude uma amostra conhecida e confere a resposta">Testar a IA</button>
+            <button class="btn small" type="button" id="ai-run" data-role="admin">Rodar agora</button>
+          </div></div>
         <p class="small" id="ai-status"></p>
+        <div id="ai-test-result"></div>
         <div class="table-wrap"><table class="table" id="ai-verdicts"></table></div>
+      </div>
+      <div class="card mt">
+        <h2>Registro da IA <span class="muted small">(cada rodada: o que foi enviado e o que o Claude respondeu sobre os riscos)</span></h2>
+        <div class="table-wrap"><table class="table" id="ai-runs"></table></div>
       </div>
       <div class="card mt"><h2>IPs com mais detecções</h2>
         <div class="table-wrap"><table class="table" id="http-top"></table></div></div>

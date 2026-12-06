@@ -990,6 +990,8 @@ $("#http-text").addEventListener("input", () => { clearTimeout(httpTextTimer); h
 
 // triagem por IA: sugestoes que o operador bloqueia ou descarta
 const VERDICT_VIEW = { malicioso: "st-bad", suspeito: "st-warn", legitimo: "st-ok" };
+const RISK_VIEW = { alto: "st-bad", medio: "st-warn", baixo: "st-ok" };
+const riskBadge = (r) => (r ? `<span class="st ${RISK_VIEW[r] || ""}">risco ${esc(r === "medio" ? "médio" : r)}</span>` : "");
 function renderAi(ai) {
   const last = ai.last;
   $("#ai-run").hidden = !can("admin") || !ai.enabled;
@@ -998,7 +1000,21 @@ function renderAi(ai) {
     : `Ligada: <span class="mono">${esc(ai.model)}</span> a cada ${ai.interval} min.`
       + (ai.pending ? " <strong>Rodada pedida: começa em alguns segundos.</strong>" : "")
       + (last ? ` Última rodada ${fmtTs(last.ts)}: ${last.error ? `<span class="st st-bad">falhou</span> ${esc(last.error)}`
-        : `${last.sent} IP(s) enviados, ${last.results} classificados${typeof last.cost === "number" ? ` (US$ ${last.cost.toFixed(4)})` : ""}`}.` : " Nenhuma rodada ainda.");
+        : `${last.sent} IP(s) enviados, ${last.results} classificados${typeof last.cost === "number" ? ` (US$ ${last.cost.toFixed(4)})` : ""}`}.` : " Nenhuma rodada ainda.")
+      + (ai.last_test ? ` Último teste ${fmtTs(ai.last_test.ts)}: ${ai.last_test.ok ? '<span class="st st-ok">claude funcionando</span>'
+        : '<span class="st st-bad">falhou</span>'}.` : (can("admin") ? " Use <strong>Testar a IA</strong> para validar o claude." : ""));
+  $("#ai-runs").innerHTML = ai.runs.length
+    ? "<thead><tr><th>quando</th><th>origem</th><th>resultado</th><th>risco e resumo do Claude</th><th class=\"num\">IPs</th><th>duração</th><th>custo</th></tr></thead><tbody>"
+      + ai.runs.map((r) => `<tr><td class="nowrap small">${fmtTs(r.ts)}</td>
+        <td class="small">${esc(r.trigger)}<div class="muted mono">${esc(r.model)}</div></td>
+        <td class="nowrap">${r.ok ? '<span class="st st-ok">ok</span>' : '<span class="st st-bad">erro</span>'}
+          ${r.malicious ? `<div class="small">${r.malicious} malicioso(s)</div>` : ""}${r.suspicious ? `<div class="small">${r.suspicious} suspeito(s)</div>` : ""}</td>
+        <td class="small">${riskBadge(r.risk)} ${esc(r.summary)}${r.error ? `<div class="alert">${esc(r.error)}</div>` : ""}
+          ${r.raw ? `<details><summary class="muted">resposta do claude</summary><pre class="code">${esc(r.raw)}</pre></details>` : ""}</td>
+        <td class="num" title="${esc(r.ips.join(", "))}">${r.sent}</td>
+        <td class="nowrap small">${r.duration_ms != null ? `${(r.duration_ms / 1000).toFixed(1)} s` : "—"}</td>
+        <td class="nowrap small">${typeof r.cost === "number" ? `US$ ${r.cost.toFixed(4)}` : "—"}</td></tr>`).join("") + "</tbody>"
+    : '<tbody><tr><td class="empty">nenhuma rodada no período</td></tr></tbody>';
   $("#ai-verdicts").innerHTML = ai.verdicts.length
     ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>veredito</th><th>motivo</th><th>requisições</th><th></th></tr></thead><tbody>"
       + ai.verdicts.map((v) => `<tr><td class="nowrap small">${fmtTs(v.ts)}</td><td>${ipCell(v.ip, null)}<div class="muted small">${esc(v.server)}</div></td>
@@ -1025,6 +1041,24 @@ $("#ai-verdicts").addEventListener("click", async (ev) => {
     if (btn.dataset.aiAct === "bloquear") refreshSoon();
   } catch (e) {
     toast(e.message, "bad");
+    btn.disabled = false;
+  }
+});
+
+$("#ai-test").addEventListener("click", async (ev) => {
+  const btn = ev.target;
+  const box = $("#ai-test-result");
+  btn.disabled = true;
+  box.innerHTML = '<p class="muted small">Enviando a amostra de teste ao claude (pode levar até 1 minuto)…</p>';
+  try {
+    const t = await api("/api/ai/test", { method: "POST" });
+    box.innerHTML = `<div class="alert ${t.ok ? "ok" : ""}"><strong>${t.ok ? "Claude funcionando" : "O teste falhou"}</strong>
+      <ul class="checks">${t.checks.map((c) => `<li>${c.ok ? "✔" : "✘"} ${esc(c.name)}${c.detail ? `: <span class="small">${esc(c.detail)}</span>` : ""}</li>`).join("")}</ul>
+      ${!t.ok && t.raw ? `<details><summary>resposta do claude</summary><pre class="code">${esc(t.raw)}</pre></details>` : ""}</div>`;
+    loadHttp();
+  } catch (e) {
+    box.innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+  } finally {
     btn.disabled = false;
   }
 });
