@@ -100,7 +100,7 @@ A ação de cada regra e os limites ficam em **Configurações → Ataques web**
 **Nunca bloqueados automaticamente:** IPs da whitelist, redes privadas e as redes da **Cloudflare**. A detecção é registrada com o motivo, por exemplo "não bloqueado: cloudflare".
 
 ### Onde estão os logs
-- **Nesta máquina:** o agente lê a configuração do nginx (`nginx -T`, a cada 10 min) e acompanha sozinho cada `access_log` em arquivo com formato compatível (o `combined` ou um que comece igual, como o `main` padrão). Em **Configurações → Logs HTTP desta máquina** aparecem os logs encontrados, com o formato e a situação de cada um:
+- **Nesta máquina:** o agente lê a configuração do nginx (`nginx -T`, a cada 10 min) e acompanha sozinho cada `access_log` em arquivo cujo `log_format` tenha `$remote_addr`, `$request` e `$status`, em qualquer ordem e com outros campos, inclusive formatos JSON. Cada log é lido pelo próprio `log_format`, campo a campo. Em **Configurações → Logs HTTP desta máquina** aparecem os logs encontrados, com o formato e a situação de cada um:
   - **lendo**: o log está sendo acompanhado;
   - **incompatível**: o motivo aparece ao lado (formato JSON, `syslog`, caminho com variável...);
   - **arquivo não existe**: o log está na configuração, mas não há arquivo.
@@ -114,7 +114,16 @@ A ação de cada regra e os limites ficam em **Configurações → Ataques web**
      ```
   3. Ajuste a dona e as permissões da pasta (`chown -R f2blog:f2blog ~f2blog/.ssh`, `chmod 700` na pasta e `600` no arquivo) e use **Testar conexão** no cadastro. O teste mostra quantas linhas chegaram em 5 s e quantas estão no formato esperado.
 
-Formato do log: o `combined` (ou o `main`) padrão do nginx. Se o teste mostrar linhas fora do formato, confira o `log_format` do nginx.
+Formato do log remoto: o `combined` (ou o `main`) padrão do nginx. O formato dos logs remotos não é conhecido pelo agente; se o teste mostrar linhas fora do formato, confira o `log_format` do nginx.
+
+**Site (Host) pedido:** o formato padrão do nginx não grava o host. Quando o `log_format` inclui `$host`, `$http_host` ou `$server_name`, o site aparece na coluna **site (Host)** das últimas detecções, nos IPs com mais detecções, na consulta de IP e na busca por texto. Ele também vai junto nas amostras enviadas à triagem por IA. Exemplo de formato com o site no fim:
+```nginx
+log_format main_host '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
+                     '"$http_referer" "$http_user_agent" "$http_x_forwarded_for" "$host"';
+access_log /var/log/nginx/access.log main_host;
+```
+- **Logs desta máquina:** o host é lido onde o `log_format` diz.
+- **Logs remotos e extras**, cujo formato o agente não conhece: o host é reconhecido em dois casos, no começo da linha (estilo vhost, `$host $remote_addr ...`) ou como o último campo entre aspas que tenha cara de nome de site.
 
 ### Triagem por IA (Claude Code)
 

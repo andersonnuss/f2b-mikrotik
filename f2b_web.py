@@ -589,7 +589,7 @@ class Panel:
         if not core.is_network(target):
             web = next((r for r in self.store.http_blocks_active() if r["ip"] == str(target)), None)
             result["http"] = {"block": web, "detections": self.store.query(
-                "SELECT ts, rule, server, method, path, status, action FROM http_detections WHERE ip = ? "
+                "SELECT ts, rule, server, host, method, path, status, action FROM http_detections WHERE ip = ? "
                 "ORDER BY id DESC LIMIT 10", (str(target),))}
             hold = self.holds().get(str(target))
             if hold:
@@ -881,11 +881,12 @@ class Panel:
             where += " AND server = ?"
             args.append(server)
         if text:
-            where += " AND (ip LIKE ? OR path LIKE ? OR ua LIKE ?)"
-            args += ["%" + text + "%"] * 3
+            where += " AND (ip LIKE ? OR path LIKE ? OR ua LIKE ? OR host LIKE ?)"
+            args += ["%" + text + "%"] * 4
         q = self.store.query
         detections = q("SELECT * FROM http_detections WHERE %s ORDER BY id DESC LIMIT 300" % where, tuple(args))
         top = q("SELECT ip, COUNT(*) AS n, GROUP_CONCAT(DISTINCT rule) AS rules, GROUP_CONCAT(DISTINCT server) AS servers,"
+                " GROUP_CONCAT(DISTINCT NULLIF(host, '')) AS hosts,"
                 " MAX(ts) AS last FROM http_detections WHERE %s GROUP BY ip ORDER BY n DESC, last DESC LIMIT 20" % where,
                 tuple(args))
         by_rule = {r["rule"]: r for r in q("SELECT rule, COUNT(*) AS n, COUNT(DISTINCT ip) AS ips FROM http_detections "

@@ -86,16 +86,85 @@ def proxy_kind(ip):
     return None
 
 
-def parse_line(line):
-    """Linha do log -> dict (ip, method, path, proto, status, ua, bad) ou None se nao reconhecida."""
-    m = LINE_RE.match(line)
-    if not m:
-        return None
-    request = m.group("request")
+# host (site) pedido: so existe no log se o log_format tiver $host, $http_host ou $server_name
+HOSTNAME_RE = re.compile(r"^(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,63})(?::\d{1,5})?$")
+TRAIL_QUOTED_RE = re.compile(r'\s+"((?:[^"\\]|\\.)*)"')
+LEAD_HOST_RE = re.compile(r'^(?P<host>[^\s"]+)\s+(?P<rest>\S+ \S+ \S+ \[.*)$', re.S)
+
+
+def _hit(ip, request, status, ua, host):
     parts = request.split(" ")
     bad = len(parts) != 3 or parts[0] not in METHODS or not parts[1].startswith(("/", "http"))
-    return {"ip": m.group("ip"), "method": parts[0][:16] if parts else "", "path": parts[1] if len(parts) > 1 else request,
-            "request": request, "status": int(m.group("status")), "ua": m.group("ua") or "", "bad": bad}
+    return {"ip": ip, "method": parts[0][:16] if parts else "", "path": parts[1] if len(parts) > 1 else request,
+            "request": request, "status": int(status), "ua": ua or "", "bad": bad, "host": (host or "")[:255]}
+
+
+def parse_line(line, fmt_re=None):
+    """Linha do log -> dict (ip, method, path, request, status, ua, bad, host) ou None se nao reconhecida.
+
+    Com `fmt_re` (o log_format do nginx compilado por compile_format) le cada campo onde o formato
+    diz. Sem ele (log remoto ou extra), usa o combined e reconhece o host nos dois jeitos comuns:
+    no comeco da linha (estilo vhost) ou como o ultimo campo entre aspas que parece um nome de site."""
+    if fmt_re is not None:
+        m = fmt_re.match(line)
+        if not m:
+            return None
+        g = m.groupdict()
+        host = g.get("host") or ""
+        return _hit(g["ip"], g["request"], g["status"], g.get("ua"), host if host != "-" else "")
+    m = LINE_RE.match(line)
+    host = ""
+    if m:
+        for q in reversed(TRAIL_QUOTED_RE.findall(line[m.end():])):
+            if HOSTNAME_RE.match(q):
+                host = q
+                break
+    else:
+        lead = LEAD_HOST_RE.match(line)
+        if lead and HOSTNAME_RE.match(lead.group("host")):
+            m = LINE_RE.match(lead.group("rest"))
+            host = lead.group("host") if m else ""
+    if not m:
+        return None
+    return _hit(m.group("ip"), m.group("request"), m.group("status"), m.group("ua"), host)
+
+
+# -- log_format do nginx -> expressao regular -------------------------------------------
+VAR_RE = re.compile(r"\$\{?([A-Za-z0-9_]+)\}?")
+FIELD_OF = {"remote_addr": "ip", "request": "request", "status": "status", "http_user_agent": "ua",
+            "host": "host", "http_host": "host", "server_name": "host", "time_local": "time"}
+
+
+def compile_format(fmt):
+    """Texto do log_format -> regex com os grupos ip, request, status (obrigatorios), ua e host;
+    None se o formato nao tiver o necessario. Funciona tambem com formatos JSON (escape=json)."""
+    out, seen, pos = [], set(), 0
+    for m in VAR_RE.finditer(fmt or ""):
+        out.append(re.escape(fmt[pos:m.start()]))
+        name = m.group(1)
+        quoted = m.start() > 0 and fmt[m.start() - 1] == '"'
+        if quoted:
+            body = r'(?:[^"\\]|\\.)*'
+        elif name == "status":
+            body = r"\d{3}"
+        elif name == "time_local":
+            body = r"[^\]]+"
+        else:
+            body = r"\S*"
+        group = FIELD_OF.get(name)
+        if group and group not in seen:
+            out.append("(?P<%s>%s)" % (group, body))
+            seen.add(group)
+        else:
+            out.append("(?:%s)" % body)
+        pos = m.end()
+    out.append(re.escape((fmt or "")[pos:]))
+    if not {"ip", "request", "status"} <= seen:
+        return None
+    try:
+        return re.compile("^" + "".join(out), re.S)
+    except re.error:
+        return None
 
 
 def _decoded(path):
@@ -127,10 +196,10 @@ class Analyzer:
             q.popleft()
         return len(q)
 
-    def feed(self, server, line, now=None):
-        """Retorna as deteccoes desta linha (lista, normalmente vazia)."""
+    def feed(self, server, line, now=None, fmt_re=None):
+        """Retorna as deteccoes desta linha (lista, normalmente vazia). `fmt_re`: o log_format do log."""
         now = now or time.time()
-        hit = parse_line(line.rstrip("\r\n"))
+        hit = parse_line(line.rstrip("\r\n"), fmt_re)
         with self.lock:
             self.lines += 1
             if hit is None:
@@ -176,7 +245,7 @@ class Analyzer:
                 self.cooldown[key] = now
                 out.append({"ts": int(now), "ip": hit["ip"], "rule": rule, "server": server, "reason": reason,
                             "method": hit["method"], "path": hit["path"][:300], "status": status,
-                            "ua": hit["ua"][:200], "action": self.action(rule)})
+                            "ua": hit["ua"][:200], "host": hit["host"], "action": self.action(rule)})
             if now - self._last_prune > 60:
                 self._prune(now)
             return out
@@ -196,7 +265,7 @@ class Analyzer:
         g["last"] = int(now)
         g["statuses"][hit["status"]] += 1
         g["lines"].append({"method": hit["method"][:16], "path": hit["path"][:240], "status": hit["status"],
-                           "ua": hit["ua"][:160]})
+                           "ua": hit["ua"][:160], "host": hit["host"]})
         self.gray[hit["ip"]] = g  # mais recente no fim
         while len(self.gray) > GRAY_MAX:
             self.gray.popitem(last=False)
@@ -223,7 +292,7 @@ class Analyzer:
 
 
 # -- descoberta dos logs de acesso na configuracao do nginx (nginx -T) -------------------------
-COMBINED = '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent'
+COMBINED = '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"'
 EXTRA_LOG_RE = re.compile(r"^/var/log/[A-Za-z0-9_.+-][A-Za-z0-9_./+-]*\.log$")
 
 
@@ -293,7 +362,8 @@ def parse_nginx_config(text):
         fmt = args[1] if len(args) > 1 and "=" not in args[1] else "combined"
         if path == "off":
             continue
-        item = {"path": path, "format": fmt, "file": file, "compatible": True, "reason": ""}
+        item = {"path": path, "format": fmt, "file": file, "compatible": True, "reason": "",
+                "pattern": formats.get(fmt, ""), "host": False}
         if path.startswith("syslog:") or path.startswith("memory:"):
             item.update(compatible=False, reason="envia para %s, não grava arquivo" % path.split(":")[0])
         elif "$" in path:
@@ -302,8 +372,10 @@ def parse_nginx_config(text):
             item.update(compatible=False, reason="caminho relativo")
         elif fmt not in formats:
             item.update(compatible=False, reason="log_format %s não encontrado" % fmt)
-        elif not " ".join(formats[fmt].split()).startswith(COMBINED):
-            item.update(compatible=False, reason="log_format %s não começa como o combined" % fmt)
+        elif compile_format(formats[fmt]) is None:
+            item.update(compatible=False, reason="log_format %s não tem $remote_addr, $request e $status" % fmt)
+        else:
+            item["host"] = "host" in compile_format(formats[fmt]).groupindex  # o log traz o site pedido
         prev = found.get(path)
         if prev is None or (item["compatible"] and not prev["compatible"]):
             found[path] = item

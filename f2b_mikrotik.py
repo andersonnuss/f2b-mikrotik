@@ -59,7 +59,7 @@ import f2b_http
 import f2b_sources
 import f2b_store
 
-__version__ = "2.6.0"
+__version__ = "2.7.0"
 
 log = logging.getLogger("f2b-mikrotik")
 
@@ -756,8 +756,8 @@ class Agent:
         return extra
 
     # -- ataques web ------------------------------------------------------------------
-    def on_http_line(self, server, line):
-        for det in self.analyzer.feed(server, line):
+    def on_http_line(self, server, line, fmt_re=None):
+        for det in self.analyzer.feed(server, line, fmt_re=fmt_re):
             self.on_detection(det)
 
     def on_detection(self, det):
@@ -837,7 +837,7 @@ class Agent:
     def _watch_local_http(self):
         """Thread: acompanha os logs HTTP desta maquina. A lista muda sem reiniciar: config.ini, os
         descobertos no nginx (relidos a cada 10 min ou quando o painel pede) e os extras do painel."""
-        watchers = {}
+        watchers, formats = {}, {}
         last_health = next_discovery = 0.0
         while not self._stop:
             try:
@@ -848,9 +848,12 @@ class Agent:
                         self.store.set_meta("nginx_discover_now", "")
                     self.discover_nginx()
                 wanted = set(self.local_http_logs())
+                # o log_format de cada log achado no nginx: le os campos (e o host) onde o formato diz
+                patterns = {x["path"]: x.get("pattern", "") for x in
+                            (self.store.get_meta_json("nginx_discovery", {}) or {}).get("logs", []) if x.get("compatible")}
             except sqlite3.Error as e:
                 self._report_error("banco", "falha ao ler a lista de logs HTTP: %s" % e)
-                wanted = set(watchers)
+                wanted, patterns = set(watchers), {}
             for path in sorted(set(watchers) - wanted):
                 del watchers[path]
                 log.info("ataques web: deixou de acompanhar %s", path)
@@ -858,9 +861,12 @@ class Agent:
                 watchers[path] = LogWatcher(path, parse=lambda line: line or None, label=path)
                 log.info("ataques web: acompanhando %s", path)
             for path, w in list(watchers.items()):
+                pattern = patterns.get(path, "")
+                if pattern not in formats:
+                    formats[pattern] = f2b_http.compile_format(pattern) if pattern else None
                 for line in w.poll():
                     try:
-                        self.on_http_line(self.http_name, line)
+                        self.on_http_line(self.http_name, line, formats[pattern])
                     except Exception:
                         log.exception("erro inesperado ao analisar o log %s", path)
             if watchers and time.monotonic() - last_health > 30:

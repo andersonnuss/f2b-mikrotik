@@ -663,7 +663,7 @@ function renderCheck(c) {
   }
   if (c.http && c.http.detections.length) {
     facts.push(`Ataques web: ${c.http.detections.length === 10 ? "10 ou mais" : c.http.detections.length} detecção(ões), a última em ${fmtTs(c.http.detections[0].ts)}: `
-      + c.http.detections.slice(0, 3).map((d) => `<span class="pill">${esc(d.rule)}</span> <span class="mono small">${esc(d.method)} ${esc(d.path.slice(0, 60))} → ${d.status}</span>`).join(" · "));
+      + c.http.detections.slice(0, 3).map((d) => `<span class="pill">${esc(d.rule)}</span> <span class="mono small">${d.host ? `${esc(d.host)} ` : ""}${esc(d.method)} ${esc(d.path.slice(0, 60))} → ${d.status}</span>`).join(" · "));
   }
   if (c.hold) {
     facts.push(`<strong>Retido no MikroTik</strong> até ${fmtTs(c.hold.release_at)}: o fail2ban liberou em ${fmtTs(c.hold.last_unban)}`
@@ -965,19 +965,20 @@ function renderHttp() {
     : '<tbody><tr><td class="empty">nenhum IP bloqueado por ataque web</td></tr></tbody>';
 
   $("#http-top").innerHTML = d.top_ips.length
-    ? "<thead><tr><th>IP</th><th>país</th><th class=\"num\">detecções</th><th>regras</th><th>servidores</th><th>última</th><th></th></tr></thead><tbody>"
+    ? "<thead><tr><th>IP</th><th>país</th><th class=\"num\">detecções</th><th>regras</th><th>servidor / site</th><th>última</th><th></th></tr></thead><tbody>"
       + d.top_ips.map((t) => `<tr><td>${ipCell(t.ip, t.proxy)}</td><td class="nowrap">${countryLabel(t.country)}</td><td class="num">${t.n}</td>
         <td>${(t.rules || "").split(",").map((x) => `<span class="pill">${esc(x)}</span>`).join(" ")}</td>
-        <td class="small">${esc((t.servers || "").split(",").join(", "))}</td><td class="nowrap small">${fmtTs(t.last)}</td>
+        <td class="small">${esc((t.servers || "").split(",").join(", "))}${t.hosts ? `<div class="mono muted">${esc(t.hosts.split(",").join(", "))}</div>` : ""}</td><td class="nowrap small">${fmtTs(t.last)}</td>
         <td><div class="actions">${t.blocked ? '<span class="st st-bad">bloqueado</span>'
           : (can("operador") && !t.proxy ? `<button type="button" class="btn small" data-act="bl-add" data-entry="${esc(t.ip)}">+ Blacklist</button>` : "")}</div></td></tr>`).join("") + "</tbody>"
     : '<tbody><tr><td class="empty">nenhuma detecção no período</td></tr></tbody>';
 
   $("#http-detections").innerHTML = d.detections.length
-    ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>regra</th><th>servidor</th><th>requisição</th><th>User-Agent</th><th>ação</th></tr></thead><tbody>"
+    ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>regra</th><th>servidor</th><th title=\"Host pedido (só quando o log_format do nginx inclui $host)\">site (Host)</th><th>requisição</th><th>User-Agent</th><th>ação</th></tr></thead><tbody>"
       + d.detections.map((x) => `<tr><td class="nowrap small">${fmtTs(x.ts)}</td><td>${ipCell(x.ip, x.proxy)}</td>
         <td class="nowrap">${countryLabel(x.country)}</td><td><span class="pill">${esc(x.rule)}</span><div class="muted small">${esc(x.reason)}</div></td>
         <td class="small">${esc(x.server)}</td>
+        <td class="mono small">${x.host ? esc(x.host) : '<span class="muted" title="o log não traz o Host">—</span>'}</td>
         <td class="mono small req" title="${esc(`${x.method} ${x.path}`)}">${esc(x.method)} ${esc(x.path.slice(0, 90))} <span class="muted">→ ${x.status}</span></td>
         <td class="small muted ua" title="${esc(x.ua)}">${esc(x.ua.slice(0, 60))}</td>
         <td><span class="st ${x.action === "bloquear" ? "st-bad" : "st-warn"}">${x.action === "bloquear" ? "bloqueado" : "alertado"}</span></td></tr>`).join("") + "</tbody>"
@@ -1021,7 +1022,7 @@ function renderAi(ai) {
         <td class="nowrap">${countryLabel(v.country)}</td>
         <td class="nowrap"><span class="st ${VERDICT_VIEW[v.verdict] || ""}">${esc(v.verdict)}</span> <span class="muted small">${v.confidence}%</span></td>
         <td class="small">${esc(v.reason)}</td>
-        <td class="small"><details><summary>${v.requests} estranha(s)</summary>${v.sample.map((x) => `<div class="mono small req">${esc(x.method)} ${esc(x.path.slice(0, 100))} → ${x.status}</div>`).join("")}</details></td>
+        <td class="small"><details><summary>${v.requests} estranha(s)</summary>${v.sample.map((x) => `<div class="mono small req">${x.host ? `<span class="muted">${esc(x.host)}</span> ` : ""}${esc(x.method)} ${esc(x.path.slice(0, 100))} → ${x.status}</div>`).join("")}</details></td>
         <td><div class="actions">${v.status !== "sugestao" ? `<span class="st ${v.status === "bloqueado" ? "st-bad" : "st-muted"}">${esc(v.status)}</span>`
           : (can("operador") && v.verdict !== "legitimo" ? `<button type="button" class="btn small" data-ai-act="bloquear" data-id="${v.id}">Bloquear</button>
             <button type="button" class="btn small" data-ai-act="descartar" data-id="${v.id}">Descartar</button>` : "")}</div></td></tr>`).join("") + "</tbody>"
@@ -1527,7 +1528,7 @@ function renderHttpLogs() {
   $("#httplogs-discover").checked = d.discover;
   const rows = [];
   (disc.logs || []).forEach((x) => rows.push(`<tr><td class="mono small">${esc(x.path)}<div class="muted">${esc(x.file || "")}</div></td>
-    <td class="small">${esc(x.format)}</td>
+    <td class="small">${esc(x.format)}${x.host ? '<div class="muted">com site (Host)</div>' : ""}</td>
     <td class="small">${!x.compatible ? `<span class="st st-muted">incompatível</span> <span class="muted">${esc(x.reason)}</span>`
       : !x.exists ? '<span class="st st-warn">arquivo não existe</span>'
         : reading.has(x.path) ? '<span class="st st-ok">lendo</span>' : '<span class="st st-muted">ignorado</span>'}</td>

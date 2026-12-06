@@ -228,6 +228,12 @@ class ConfigStore:
             except sqlite3.OperationalError:
                 pass  # o agente e o painel sobem juntos: o outro processo ja incluiu a coluna
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users (email) WHERE email IS NOT NULL")
+        # 2.7: site (Host) pedido nas deteccoes de ataques web
+        if "host" not in [r[1] for r in self.db.execute("PRAGMA table_info(http_detections)")]:
+            try:
+                self.db.execute("ALTER TABLE http_detections ADD COLUMN host TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass  # o outro processo ja incluiu a coluna
         # 2.4: fontes de log HTTP (arquivo de log no servidor remoto)
         if "path" not in [r[1] for r in self.db.execute("PRAGMA table_info(sources)")]:
             try:
@@ -770,11 +776,11 @@ class ConfigStore:
     # -- ataques web: deteccoes e bloqueios automaticos (f2b_http.py) -------------------
     def http_detection_add(self, det):
         with self.lock:
-            self.db.execute("INSERT INTO http_detections (ts, ip, rule, server, reason, method, path, status, ua, action) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            self.db.execute("INSERT INTO http_detections (ts, ip, rule, server, reason, method, path, status, ua, action, "
+                            "host) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (det["ts"], det["ip"], det["rule"], det["server"], det.get("reason", ""),
                              det.get("method", ""), det.get("path", ""), det.get("status"), det.get("ua", ""),
-                             det.get("action", "alertar")))
+                             det.get("action", "alertar"), det.get("host", "")))
 
     def http_purge(self, days):
         with self.lock:
