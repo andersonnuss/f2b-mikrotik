@@ -1053,10 +1053,15 @@ $("#http-text").addEventListener("input", () => { clearTimeout(httpTextTimer); h
 // honeypot: conexoes recebidas na porta isca
 const HP_OUTCOME = { bloqueado: ["st-bad", "bloqueado"], "ja bloqueado": ["st-muted", "já bloqueado"],
   observado: ["st-warn", "teria bloqueado"], protegido: ["st-info", "protegido"] };
+// "8888,2323" -> "portas 2323, 8888" (a lista ja vem ordenada do servidor)
+const portsLabel = (v) => {
+  const list = String(v || "").split(",").filter(Boolean);
+  return `${list.length > 1 ? "portas" : "porta"} <span class="mono">${esc(list.join(", "))}</span>`;
+};
 function renderHoneypot(hp) {
   const h = hp.health;
   $("#hp-status").innerHTML = !hp.enabled ? "· desligado (Configurações → Honeypot)"
-    : `· porta <span class="mono">${esc(hp.bind)}:${hp.port}</span>, ${hp.mode === "bloquear" ? `bloqueia por ${esc(hp.block_time)}` : "só registra"} · `
+    : `· ${portsLabel(hp.port)} em <span class="mono">${esc(hp.bind)}</span>, ${hp.mode === "bloquear" ? `bloqueia por ${esc(hp.block_time)}` : "só registra"} · `
       + (h && h.fails ? `<span class="st st-bad">falhando</span> ${esc(h.last_error)}` : (h ? '<span class="st st-ok">ouvindo</span>' : "iniciando…"))
       + ` · ${hp.totals.n} conexão(ões) de ${hp.totals.ips} IP(s), ${hp.totals.blocked} bloqueado(s) no período`;
   const sensors = (hp.sensors || []).filter((x) => x.enabled);
@@ -1072,7 +1077,7 @@ function renderHoneypot(hp) {
         const [cls, label] = HP_OUTCOME[x.outcome] || ["", x.outcome];
         const what = x.protocol === "http" ? `${x.method} ${x.path}` : x.detail;
         return `<tr><td class="nowrap small">${fmtTs(x.ts)}</td><td>${ipCell(x.ip, null)}</td><td class="nowrap">${countryLabel(x.country)}</td>
-          <td class="mono small nowrap" title="porta ${x.port}">${x.sensor ? esc(x.sensor) : "este servidor"}</td>
+          <td class="mono small nowrap" title="porta ${x.port}">${x.sensor ? esc(x.sensor) : "este servidor"}<span class="muted">:${x.port}</span></td>
           <td><span class="pill">${esc(x.protocol)}</span></td><td class="mono small">${x.host ? esc(x.host) : '<span class="muted">—</span>'}</td>
           <td class="mono small req" title="${esc(what)}${x.ua ? ` · ${esc(x.ua)}` : ""}">${esc(what.slice(0, 90))}${x.ua ? `<div class="muted">${esc(x.ua.slice(0, 60))}</div>` : ""}</td>
           <td class="nowrap"><span class="st ${cls}">${esc(label)}</span>${x.reason ? ` <span class="muted small">${esc(x.reason)}</span>` : ""}</td>
@@ -1214,7 +1219,7 @@ function renderSources() {
         <td><strong>${esc(src.name)}</strong></td>
         <td class="mono small">${esc(src.username)}@${esc(src.host)}${src.port !== 22 ? `:${src.port}` : ""}<div class="muted">${src.kind === "ssh" ? `a cada ${src.interval} s` : "tempo real"}</div></td>
         <td class="small">${src.kind === "http" ? `<span class="pill info">log do nginx</span><div class="mono muted">${esc(src.path)}</div>`
-          : src.kind === "honeypot" ? `<span class="pill info">honeypot remoto</span> porta <span class="mono">${src.listen_port}</span><div class="mono muted">${esc(src.path)}</div>`
+          : src.kind === "honeypot" ? `<span class="pill info">honeypot remoto</span> ${portsLabel(src.listen_port)}<div class="mono muted">${esc(src.path)}</div>`
           : (src.jails ? esc(src.jails) : '<span class="muted">todas</span>')}</td>
         <td>${sourceStatus(src)}${src.kind === "honeypot" ? `<div class="muted small">${src.hits_24h ? `${src.hits_24h} conexão(ões) em 24 h, última ${fmtTs(src.last_hit)}` : "nenhuma conexão em 24 h"}</div>` : ""}</td>
         <td class="num" title="${src.kind === "honeypot" ? "IPs distintos em 24 h" : esc(Object.entries(src.jail_counts).map(([j, n]) => `${j}: ${n}`).join(", "))}">${src.kind === "ssh" && src.fetched_at ? src.ip_count : src.kind === "honeypot" ? src.ip_count : "—"}</td>
@@ -1312,7 +1317,7 @@ function sourceFormData() {
   return {
     id: editingSource ? editingSource.id : undefined,
     kind: S("kind").value, path: S("path").value.trim() || SRC_PATH[S("kind").value] || "",
-    listen_port: S("listen_port").value ? Number(S("listen_port").value) : 8888,
+    listen_port: S("listen_port").value.trim() || "8888",
     name: S("name").value.trim(), host: S("host").value.trim(), username: S("username").value.trim(),
     port: S("port").value ? Number(S("port").value) : 22, jails: S("jails").value.trim(),
     interval: S("interval").value ? Number(S("interval").value) : 300, enabled: S("enabled").checked,
@@ -1327,7 +1332,7 @@ function openSensorDialog(src) {
   sensorSource = src;
   sensorForm.reset();
   $("#sensor-host").textContent = src.host;
-  $("#sensor-port").textContent = src.listen_port;
+  $("#sensor-port").textContent = String(src.listen_port).split(",").join(", ");
   sensorForm.elements.admin_port.value = src.port !== 22 ? src.port : "";
   $("#sensor-result").innerHTML = "";
   $("#sensor-install").disabled = false;
@@ -1456,13 +1461,13 @@ function renderStats() {
   ].map(([v, l]) => `<div class="stat"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join("");
   const filt = [s.filter.country && `país ${s.filter.country === "??" ? "desconhecido" : countryName(s.filter.country)}`,
     s.filter.jail && `jail ${s.filter.jail}`].filter(Boolean).join(", ");
-  $("#chart-title").textContent = `Bloqueios e desbloqueios por ${daily ? "dia" : "hora"} · ${period}`
+  $("#chart-title").textContent = `Bloqueios por motivo e desbloqueios por ${daily ? "dia" : "hora"} · ${period}`
     + (filt ? ` · ${filt}` : "")
     + (t.peak_ts ? ` · pico de ${t.peak_blocks} ${daily ? `em ${fmtDay(t.peak_ts)}` : `às ${fmtTs(t.peak_ts)}`}` : "");
 
   drawHourly(s.series, daily);
-  $("#hourly-table").innerHTML = `<thead><tr><th>${daily ? "dia" : "hora"}</th><th class="num">bloqueios</th><th class="num">desbloqueios</th></tr></thead><tbody>`
-    + s.series.slice().reverse().map((p) => `<tr><td>${daily ? fmtDay(p.ts) : fmtTs(p.ts)}</td><td class="num">${p.blocks}</td><td class="num">${p.unblocks}</td></tr>`).join("")
+  $("#hourly-table").innerHTML = `<thead><tr><th>${daily ? "dia" : "hora"}</th>${REASONS.map(([k, l]) => `<th class="num"><span class="swatch r-${k}"></span>${esc(l)}</th>`).join("")}<th class="num">bloqueios</th><th class="num">desbloqueios</th></tr></thead><tbody>`
+    + s.series.slice().reverse().map((p) => `<tr><td>${daily ? fmtDay(p.ts) : fmtTs(p.ts)}</td>${REASONS.map(([k]) => `<td class="num">${(p.reasons || {})[k] || 0}</td>`).join("")}<td class="num">${p.blocks}</td><td class="num">${p.unblocks}</td></tr>`).join("")
     + "</tbody>";
 
   $("#top-ips-period").textContent = `(${period})`;
@@ -1503,8 +1508,27 @@ function hbars(sel, items) {
 const fmtDay = (ts) => { const d = new Date(ts * 1000); return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`; };
 const MONTHS = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
 
-// barras agrupadas por hora (ou dia): azul = bloqueios, laranja = desbloqueios, um eixo so
+// motivo do bloqueio: ordem e cor fixas (a cor segue o motivo, nunca a posicao no ranking)
+const REASONS = [
+  ["fail2ban", "fail2ban (SSH e outros)"],
+  ["http", "ataques web"],
+  ["combo", "regras combinadas"],
+  ["honeypot", "honeypot"],
+  ["blacklist", "blacklist"],
+];
+
+function renderLegend(series) {
+  const tot = Object.fromEntries(REASONS.map(([k]) => [k, 0]));
+  let unblocks = 0;
+  series.forEach((p) => { REASONS.forEach(([k]) => { tot[k] += (p.reasons || {})[k] || 0; }); unblocks += p.unblocks; });
+  $("#chart-legend").innerHTML = REASONS.map(([k, label]) =>
+    `<span class="legend-item${tot[k] ? "" : " off"}" title="bloqueios por ${esc(label)} no período"><span class="swatch r-${k}"></span>${esc(label)} <strong>${tot[k]}</strong></span>`).join("")
+    + `<span class="legend-item" title="desbloqueios no período"><span class="swatch r-unblock"></span>desbloqueios <strong>${unblocks}</strong></span>`;
+}
+
+// por hora (ou dia): bloqueios empilhados por motivo + desbloqueios em cinza ao lado, um eixo so
 function drawHourly(series, daily = false) {
+  renderLegend(series);
   const box = $("#hourly-chart");
   const W = Math.max(320, box.clientWidth || 900);
   const H = 240;
@@ -1519,13 +1543,16 @@ function drawHourly(series, daily = false) {
   const slot = iw / n;
   const gap = 2;
   const bw = Math.max(1, Math.min(14, (slot - gap * 2) / 2));
+  const base = M.top + ih;
+  const reasonsOf = (p) => REASONS.map(([k]) => [k, (p.reasons || {})[k] || 0]);
 
-  const bar = (x, v, cls) => {
-    if (!v) return "";
-    const h = ih * (v / top);
-    const r = Math.min(4, bw / 2, h);
-    const y0 = M.top + ih;
-    return `<path class="${cls}" d="M${x},${y0} V${y0 - h + r} Q${x},${y0 - h} ${x + r},${y0 - h} H${x + bw - r} Q${x + bw},${y0 - h} ${x + bw},${y0 - h + r} V${y0} Z"/>`;
+  // retangulo de baixo para cima; so o pedaco de cima da pilha tem os cantos arredondados
+  const rect = (x, y0, h, cls, round) => {
+    if (h <= 0) return "";
+    const r = round ? Math.min(4, bw / 2, h) : 0;
+    const t = y0 - h;
+    return r ? `<path class="${cls}" d="M${x},${y0} V${t + r} Q${x},${t} ${x + r},${t} H${x + bw - r} Q${x + bw},${t} ${x + bw},${t + r} V${y0} Z"/>`
+      : `<rect class="${cls}" x="${x}" y="${t}" width="${bw}" height="${h}"/>`;
   };
 
   let grid = "";
@@ -1534,17 +1561,37 @@ function drawHourly(series, daily = false) {
       + `<text class="axis" x="${M.left - 6}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
   }
   const every = daily ? (n <= 31 ? 5 : 14) : (n <= 24 ? 3 : 24);
-  // ate 48 h: barras agrupadas; acima disso as barras ficariam com 1 px, entao vira linha
+  // ate 48 h: barras; acima disso as barras ficariam com 1 px, entao vira area empilhada
   const asLines = n > 48;
   let labels = "";
   let bars = "";
   if (asLines) {
-    const pts = (key) => series.map((p, i) => `${(M.left + slot * i + slot / 2).toFixed(1)},${y(p[key]).toFixed(1)}`).join(" ");
-    bars = `<polyline class="l2" points="${pts("unblocks")}"/><polyline class="l1" points="${pts("blocks")}"/>`;
+    const xs = series.map((_p, i) => (M.left + slot * i + slot / 2).toFixed(1));
+    const acc = series.map(() => 0);
+    REASONS.forEach(([k]) => {
+      const lower = acc.slice();
+      series.forEach((p, i) => { acc[i] += (p.reasons || {})[k] || 0; });
+      if (acc.every((v, i) => v === lower[i])) return;
+      const upPts = xs.map((x, i) => `${x},${y(acc[i]).toFixed(1)}`);
+      const downPts = xs.map((x, i) => `${x},${y(lower[i]).toFixed(1)}`).reverse();
+      bars += `<polygon class="area r-${k}" points="${upPts.concat(downPts).join(" ")}"/>`;
+    });
+    const ub = xs.map((x, i) => `${x},${y(series[i].unblocks).toFixed(1)}`).join(" ");
+    bars += `<polyline class="l-halo" points="${ub}"/><polyline class="l-unblock" points="${ub}"/>`;  // contorno: aparece sobre as areas
   }
   series.forEach((p, i) => {
     const cx = M.left + slot * i + slot / 2;
-    if (!asLines) bars += bar(cx - bw - gap / 2, p.blocks, "b1") + bar(cx + gap / 2, p.unblocks, "b2");
+    if (!asLines) {
+      const x = cx - bw - gap / 2;
+      const parts = reasonsOf(p).filter(([, v]) => v);
+      let y0 = base;
+      parts.forEach(([k, v], j) => {
+        const h = ih * (v / top);
+        bars += rect(x, y0, h, `seg r-${k}`, j === parts.length - 1);
+        y0 -= h;
+      });
+      bars += rect(cx + gap / 2, base, ih * (p.unblocks / top), "r-unblock", true);
+    }
     const d = new Date(p.ts * 1000);
     let txt = null;
     if (daily && n > 92) txt = d.getDate() === 1 ? MONTHS[d.getMonth()] : null;  // 1 ano: um rotulo por mes
@@ -1554,7 +1601,7 @@ function drawHourly(series, daily = false) {
   });
 
   box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img"
-      aria-label="Bloqueios e desbloqueios por ${daily ? "dia" : "hora"}">${grid}<g>${bars}</g>${labels}
+      aria-label="Bloqueios por motivo e desbloqueios por ${daily ? "dia" : "hora"}">${grid}<g>${bars}</g>${labels}
       <line class="hover-line" x1="0" x2="0" y1="${M.top}" y2="${M.top + ih}" visibility="hidden"/></svg>
     <div class="chart-tip" hidden></div>`;
 
@@ -1572,12 +1619,14 @@ function drawHourly(series, daily = false) {
     const end = new Date((p.ts + 3600) * 1000);
     const when = daily ? `${fmtDay(p.ts)} (${new Date(p.ts * 1000).toLocaleDateString("pt-BR", { weekday: "short" })})`
       : `${fmtTs(p.ts)}–${pad(end.getHours())}:00`;
-    tip.innerHTML = `<div class="tip-title">${when}</div>
-      <div><span class="swatch s1"></span>bloqueios <strong>${p.blocks}</strong></div>
-      <div><span class="swatch s2"></span>desbloqueios <strong>${p.unblocks}</strong></div>`;
+    const rows = reasonsOf(p).filter(([, v]) => v).reverse()  // mesma ordem da pilha, de cima para baixo
+      .map(([k, v]) => `<div><span class="swatch r-${k}"></span>${esc(REASONS.find((r) => r[0] === k)[1])} <strong>${v}</strong></div>`).join("");
+    tip.innerHTML = `<div class="tip-title">${when}</div>${rows}
+      <div class="${rows ? "tip-total" : ""}">bloqueios <strong>${p.blocks}</strong></div>
+      <div><span class="swatch r-unblock"></span>desbloqueios <strong>${p.unblocks}</strong></div>`;
     tip.hidden = false;
     const px = (cx / W) * rect.width;
-    tip.style.left = `${Math.min(Math.max(px + 12, 0), rect.width - 170)}px`;
+    tip.style.left = `${Math.min(Math.max(px + 12, 0), rect.width - 190)}px`;
     tip.style.top = "8px";
   });
   svg.addEventListener("mouseleave", () => { tip.hidden = true; line.setAttribute("visibility", "hidden"); });

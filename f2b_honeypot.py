@@ -12,7 +12,10 @@ Modo sensor (outro servidor, ex.: um VPS em outra regiao): o mesmo honeypot roda
 e sem falar com os MikroTiks, e so grava cada conexao como uma linha JSON. O agente central le esse
 arquivo por SSH (fonte "honeypot remoto") e decide ali o que bloquear:
 
-    python3 f2b_honeypot.py --sensor --port 8888 --log /var/log/f2b-honeypot/hits.jsonl
+    python3 f2b_honeypot.py --sensor --port 8888,2323,3389 --log /var/log/f2b-honeypot/hits.jsonl
+
+Uma ou mais portas (separadas por virgula, ate MAX_PORTS): cada uma tem a sua thread, e uma porta
+que nao abre (ja usada por outro servico) nao derruba as outras.
 """
 
 import argparse
@@ -28,6 +31,35 @@ HONEYPOT_READ = 4096
 HONEYPOT_TIMEOUT = 3.0
 HONEYPOT_MAX_CONN = 64
 HTTP_RE = re.compile(rb"^([A-Z]{3,10}) (\S{1,2048}) HTTP/\d(?:\.\d)?\r?\n")
+MAX_PORTS = 20
+PORTS_SPLIT = re.compile(r"[,;\s]+")
+
+
+def parse_ports(value):
+    """'8888, 2323' / 8888 / [8888, 2323] -> [2323, 8888] (sem repeticao). ValueError se invalido."""
+    items = value if isinstance(value, (list, tuple)) else PORTS_SPLIT.split(str(value if value is not None else ""))
+    ports = set()
+    for item in items:
+        item = str(item).strip()
+        if not item:
+            continue
+        if not item.isdigit():
+            raise ValueError("porta invalida: %s" % item[:20])
+        port = int(item)
+        if not 1 <= port <= 65535:
+            raise ValueError("porta fora do intervalo (1-65535): %d" % port)
+        ports.add(port)
+    if not ports:
+        raise ValueError("informe ao menos uma porta")
+    if len(ports) > MAX_PORTS:
+        raise ValueError("no maximo %d portas" % MAX_PORTS)
+    return sorted(ports)
+
+
+def format_ports(ports):
+    return ",".join(str(p) for p in parse_ports(ports))
+
+
 HTTP_404 = (b"HTTP/1.1 404 Not Found\r\nServer: nginx\r\nContent-Type: text/html\r\nContent-Length: 0\r\n"
             b"Connection: close\r\n\r\n")
 
@@ -209,16 +241,16 @@ class SensorLog:
 
     def write(self, info):
         now = int(time.time())
-        minute, count = self.rate.get(info["ip"], (0, 0))
-        count = count + 1 if minute == now // 60 else 1
-        self.rate[info["ip"]] = (now // 60, count)
-        if len(self.rate) > 10000:
-            self.rate = {k: v for k, v in self.rate.items() if v[0] == now // 60}
-        if count > SENSOR_RATE:
-            return False
         line = json.dumps(dict({k: info.get(k) for k in SENSOR_FIELDS}, ts=now), ensure_ascii=True,
                           separators=(",", ":"), sort_keys=True)
-        with self.lock:
+        with self.lock:  # varias portas (e conexoes) gravam ao mesmo tempo
+            minute, count = self.rate.get(info["ip"], (0, 0))
+            count = count + 1 if minute == now // 60 else 1
+            self.rate[info["ip"]] = (now // 60, count)
+            if len(self.rate) > 10000:
+                self.rate = {k: v for k, v in self.rate.items() if v[0] == now // 60}
+            if count > SENSOR_RATE:
+                return False
             try:
                 if os.path.getsize(self.path) > self.max_bytes:
                     os.replace(self.path, self.path + ".1")
@@ -233,13 +265,15 @@ def sensor_main(argv=None):
     ap = argparse.ArgumentParser(description="f2b-mikrotik: honeypot em modo sensor (grava as conexoes em JSON)")
     ap.add_argument("--sensor", action="store_true", help="roda o honeypot sozinho, gravando em --log")
     ap.add_argument("--bind", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=8888)
+    ap.add_argument("--port", default="8888", help="uma ou mais portas, separadas por virgula")
     ap.add_argument("--log", default="/var/log/f2b-honeypot/hits.jsonl")
     args = ap.parse_args(argv)
     if not args.sensor:
         ap.error("use --sensor (no servidor central o honeypot roda dentro do agente)")
-    if not 1 <= args.port <= 65535:
-        ap.error("porta invalida")
+    try:
+        ports = parse_ports(args.port)
+    except ValueError as e:
+        ap.error(str(e))
     out = SensorLog(args.log)
 
     def on_hit(info):
@@ -247,17 +281,21 @@ def sensor_main(argv=None):
             print("%s %s:%s %s %s" % (info["ip"], info["port"], info["protocol"], info.get("method") or "",
                                       (info.get("path") or info.get("detail") or "")[:100]), flush=True)
 
-    def on_state(error):
-        print(("ERRO: %s" % error) if error else "ouvindo em %s:%d, gravando em %s" % (args.bind, args.port, args.log),
-              file=sys.stderr, flush=True)
+    def state_for(port):
+        def on_state(error):
+            print(("ERRO: %s" % error) if error else "ouvindo em %s:%d, gravando em %s" % (args.bind, port, args.log),
+                  file=sys.stderr, flush=True)
+        return on_state
 
-    hp = Honeypot(args.bind, args.port, on_hit, on_state)
-    hp.start()
+    pots = [Honeypot(args.bind, port, on_hit, state_for(port)) for port in ports]
+    for hp in pots:
+        hp.start()
     try:
-        while hp.is_alive():
-            hp.join(1)
+        while any(hp.is_alive() for hp in pots):
+            time.sleep(1)
     except KeyboardInterrupt:
-        hp.stop()
+        for hp in pots:
+            hp.stop()
     return 0
 
 

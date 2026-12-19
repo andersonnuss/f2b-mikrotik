@@ -62,7 +62,7 @@ import f2b_sensor
 import f2b_sources
 import f2b_store
 
-__version__ = "2.13.1"
+__version__ = "2.14"
 SENSOR_SEEN = 3000  # conexoes lembradas por sensor (o tail rele no maximo 1000 ao reconectar)
 
 log = logging.getLogger("f2b-mikrotik")
@@ -591,7 +591,9 @@ class Agent:
         self.ai_key_file = cfg["ai"].get("api_key_file", "").strip()
         # honeypot: endereco de escuta no config.ini; porta, modo e tempo no painel
         self.honeypot_bind = cfg["honeypot"].get("bind", "").strip() or "0.0.0.0"
-        self._honeypot = None
+        self._honeypots = {}  # porta -> f2b_honeypot.Honeypot (uma thread por porta)
+        self._honeypot_errors = {}  # porta -> erro ao abrir (as outras portas seguem funcionando)
+        self._honeypot_lock = threading.Lock()
         self._honeypot_cfg = None
         self._honeypot_rate = {}  # ip -> (minuto, conexoes): no maximo 60 registros por IP por minuto
         self.analyzer = f2b_http.Analyzer(lambda: self.settings)
@@ -1188,28 +1190,60 @@ class Agent:
 
     # -- honeypot ---------------------------------------------------------------------
     def _sync_honeypot(self):
-        """Liga, desliga ou troca a porta do honeypot conforme as configuracoes (sem reiniciar)."""
-        want = (bool(self.settings["honeypot_enabled"]), int(self.settings["honeypot_port"]))
+        """Liga, desliga ou troca as portas do honeypot conforme as configuracoes (sem reiniciar).
+        So abre/fecha as portas que mudaram: as que continuam na lista nao sao interrompidas."""
+        try:
+            ports = f2b_honeypot.parse_ports(self.settings["honeypot_port"])
+        except ValueError:
+            ports = [8888]
+        want = set(ports) if self.settings["honeypot_enabled"] else set()
         if want == self._honeypot_cfg:
             return
-        if self._honeypot is not None:
-            self._honeypot.stop()
-            self._honeypot = None
-            log.info("honeypot: porta %d fechada", self._honeypot_cfg[1])
         self._honeypot_cfg = want
-        if want[0]:
-            self._honeypot = f2b_honeypot.Honeypot(self.honeypot_bind, want[1], self.on_honeypot_hit,
-                                                   self._honeypot_state)
-            self._honeypot.start()
+        with self._honeypot_lock:
+            gone = sorted(set(self._honeypots) - want)
+            had_error = any(p in self._honeypot_errors for p in gone)
+            stopping = [self._honeypots.pop(p) for p in gone]
+            for p in gone:
+                self._honeypot_errors.pop(p, None)
+            new = [p for p in sorted(want) if p not in self._honeypots]
+            for port in new:
+                self._honeypots[port] = f2b_honeypot.Honeypot(
+                    self.honeypot_bind, port, self.on_honeypot_hit,
+                    lambda error, port=port: self._honeypot_state(port, error))
+            starting = [self._honeypots[p] for p in new]
+        for hp, port in zip(stopping, gone):
+            hp.stop()
+            log.info("honeypot: porta %d fechada", port)
+        for hp in starting:
+            hp.start()
+        if not want:
+            try:
+                self.store.health_delete("honeypot")
+            except sqlite3.Error:
+                pass
+        elif had_error:
+            self._honeypot_state(None, None)  # a porta com erro saiu da lista: atualiza a saude
 
-    def _honeypot_state(self, error):
-        port = self._honeypot_cfg[1] if self._honeypot_cfg else 0
-        self._health("honeypot", "honeypot", "honeypot %s:%d" % (self.honeypot_bind, port), error)
-        if error:
-            self._report_error("honeypot", "honeypot: %s" % error)
+    def _honeypot_state(self, port, error):
+        """Aviso de uma das portas (ou port=None: so recalcula). A saude junta os erros de todas."""
+        with self._honeypot_lock:
+            if port is not None:
+                if port not in self._honeypots:
+                    return  # porta ja fechada (aviso atrasado da thread)
+                if error:
+                    self._honeypot_errors[port] = error
+                else:
+                    self._honeypot_errors.pop(port, None)
+            ports = ",".join(str(p) for p in sorted(self._honeypots)) or "-"
+            problem = "; ".join(self._honeypot_errors[p] for p in sorted(self._honeypot_errors)) or None
+        if port is not None and not error:
+            log.info("honeypot: ouvindo em %s:%d (%s)", self.honeypot_bind, port, self.settings["honeypot_mode"])
+        self._health("honeypot", "honeypot", "honeypot %s porta(s) %s" % (self.honeypot_bind, ports), problem)
+        if problem:
+            self._report_error("honeypot", "honeypot: %s" % problem)
         else:
             self._clear_error("honeypot", "honeypot ouvindo novamente")
-            log.info("honeypot: ouvindo em %s:%d (%s)", self.honeypot_bind, port, self.settings["honeypot_mode"])
 
     def on_honeypot_hit(self, info, sensor=""):
         """Alguem conectou no honeypot (deste servidor ou de um sensor remoto): registra e bloqueia o IP
@@ -1773,8 +1807,8 @@ class Agent:
             time.sleep(0.5)
         for thread, _src in self._http_threads.values():
             thread.stop()
-        if self._honeypot is not None:
-            self._honeypot.stop()
+        for hp in list(self._honeypots.values()):
+            hp.stop()
         self.audit("agente.encerrado", __version__)
         log.info("agente finalizado")
 

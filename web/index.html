@@ -145,11 +145,8 @@
       <div class="stats" id="stats-kpis"></div>
       <div class="card chart-card">
         <div class="chart-head">
-          <h2 id="chart-title">Bloqueios e desbloqueios por hora</h2>
-          <div class="legend-row">
-            <span class="legend-item"><span class="swatch s1"></span>bloqueios</span>
-            <span class="legend-item"><span class="swatch s2"></span>desbloqueios</span>
-          </div>
+          <h2 id="chart-title">Bloqueios por motivo e desbloqueios por hora</h2>
+          <div class="legend-row" id="chart-legend"></div>
         </div>
         <div class="chart" id="hourly-chart"></div>
         <details class="mt"><summary class="muted small">ver como tabela</summary>
@@ -263,7 +260,7 @@
         </ol>
         <h2 class="mt">Honeypot remoto (sensor em outro servidor)</h2>
         <ol class="small steps">
-          <li>Cadastre a fonte com o tipo <strong>honeypot remoto</strong>, o IP do servidor e a porta do honeypot (padrão 8888). O usuário <span class="mono">f2bhp</span> é criado pela instalação.</li>
+          <li>Cadastre a fonte com o tipo <strong>honeypot remoto</strong>, o IP do servidor e as portas do honeypot (padrão 8888; várias separadas por vírgula, como <span class="mono">8888, 23, 3389</span>). O usuário <span class="mono">f2bhp</span> é criado pela instalação.</li>
           <li>Ao salvar, informe o usuário e a senha de um administrador do servidor (root ou alguém com sudo). O painel entra uma vez, instala o serviço <span class="mono">f2b-honeypot</span>, cria o usuário <span class="mono">f2bhp</span> e grava a chave do agente presa à leitura do arquivo. A senha é descartada em seguida. Use <strong>Instalar</strong> de novo para atualizar o sensor depois de atualizar este painel.</li>
           <li>Requer Linux com systemd e python3 no servidor. Libere a porta no firewall do provedor (o <span class="mono">ufw</span>, se ativo, é liberado pela instalação).</li>
           <li>Sem senha: crie o usuário e cole em <span class="mono">~f2bhp/.ssh/authorized_keys</span> a linha abaixo (os passos manuais estão no README):
@@ -326,11 +323,11 @@
             <label>Gasto máximo por rodada (US$)<input name="ai_budget_usd" type="number" min="0.05" max="20" step="0.05"></label>
             <label class="span-2">Modelo<input name="ai_model" class="mono" placeholder="claude-opus-5-5"></label>
           </div>
-          <h2 class="mt">Honeypot <span class="muted small">(porta que ninguém legítimo usa: quem conecta é bloqueado)</span></h2>
-          <p class="muted small">O agente abre a porta neste servidor e registra toda conexão (IP, requisição HTTP, site do TLS, banner SSH ou os primeiros bytes). Para receber tráfego da internet, a porta precisa estar exposta (IP público ou dst-nat no MikroTik). Whitelist, redes privadas e Cloudflare nunca são bloqueadas.</p>
+          <h2 class="mt">Honeypot <span class="muted small">(portas que ninguém legítimo usa: quem conecta é bloqueado)</span></h2>
+          <p class="muted small">O agente abre as portas neste servidor e registra toda conexão (IP, requisição HTTP, site do TLS, banner SSH ou os primeiros bytes). Informe uma ou mais portas separadas por vírgula (até 20), por exemplo <span class="mono">8888, 2323, 3389, 5900</span>. Não use portas de serviços reais deste servidor (SSH, 80/443, a porta deste painel): elas não abrem e aparecem como falha. Para receber tráfego da internet, as portas precisam estar expostas (IP público ou dst-nat no MikroTik). Whitelist, IPs de saída da rede, redes privadas e Cloudflare nunca são bloqueados.</p>
           <div class="form-grid">
             <label class="check-inline span-2"><input type="checkbox" name="honeypot_enabled"> ligar o honeypot</label>
-            <label>Porta<input name="honeypot_port" type="number" min="1024" max="65535"></label>
+            <label>Portas<input name="honeypot_port" class="mono" placeholder="ex.: 8888, 2323, 3389" title="uma ou mais portas, separadas por vírgula (até 20)"></label>
             <label>Ao receber uma conexão<select name="honeypot_mode">
               <option value="bloquear">bloquear o IP</option>
               <option value="observar">só registrar (observação)</option>
@@ -488,7 +485,7 @@
   <dialog id="sensor-dialog">
     <form id="sensor-form" method="dialog" autocomplete="off">
       <h2 id="sensor-dialog-title">Instalar o honeypot remoto</h2>
-      <p class="small">O painel entra <strong>uma única vez</strong> em <span class="mono" id="sensor-host"></span> com o usuário e a senha abaixo, instala ou atualiza o sensor (serviço <span class="mono">f2b-honeypot</span>, porta <span class="mono" id="sensor-port"></span>) e grava a chave do agente. A senha não é guardada em lugar nenhum.</p>
+      <p class="small">O painel entra <strong>uma única vez</strong> em <span class="mono" id="sensor-host"></span> com o usuário e a senha abaixo, instala ou atualiza o sensor (serviço <span class="mono">f2b-honeypot</span>, porta(s) <span class="mono" id="sensor-port"></span>) e grava a chave do agente. A senha não é guardada em lugar nenhum.</p>
       <div class="form-grid">
         <label>Usuário administrador<input name="admin_user" required class="mono" value="root" autocomplete="off"></label>
         <label>Porta SSH<input name="admin_port" type="number" min="1" max="65535" placeholder="22"></label>
@@ -519,7 +516,7 @@
         <label>Porta SSH<input name="port" type="number" min="1" max="65535" placeholder="22"></label>
         <label class="span-2" data-kind="ssh">Jails a considerar<input name="jails" placeholder="vazio = todas (ex.: sshd, postfix)"></label>
         <label data-kind="ssh">Ler a cada (s)<input name="interval" type="number" min="60" max="3600" placeholder="300"></label>
-        <label data-kind="honeypot">Porta do honeypot<input name="listen_port" type="number" min="1024" max="65535" placeholder="8888"></label>
+        <label data-kind="honeypot">Portas do honeypot<input name="listen_port" class="mono" placeholder="ex.: 8888, 2323, 3389" title="uma ou mais portas, separadas por vírgula (até 20)"></label>
         <label class="span-2" data-kind="http honeypot">Arquivo de log no servidor<input name="path" class="mono" placeholder="/var/log/nginx/access.log"></label>
         <p class="span-2 muted small" data-kind="honeypot">O agente lê o sensor com o usuário <span class="mono">f2bhp</span>, criado pela instalação. O usuário administrador (ex.: <span class="mono">kali</span> com sudo) só é pedido na hora de instalar. Depois de salvar, o painel pede usuário e senha do servidor <strong>uma única vez</strong> para instalar o sensor. A senha não é gravada: dali em diante o agente entra com a chave dele, presa à leitura do arquivo do sensor.</p>
         <label class="check-inline"><input type="checkbox" name="enabled" checked> ativa</label>

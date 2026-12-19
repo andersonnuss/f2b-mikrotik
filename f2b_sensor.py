@@ -22,6 +22,8 @@ import stat
 import subprocess
 import tempfile
 
+import f2b_honeypot
+
 SENSOR_USER = "f2bhp"
 SENSOR_LOG = "/var/log/f2b-honeypot/hits.jsonl"
 SENSOR_DIR = "/opt/f2b-honeypot"
@@ -76,7 +78,7 @@ Wants=network-online.target
 [Service]
 User={user}
 ExecStart=/usr/bin/env python3 {dir}/f2b_honeypot.py --sensor --bind {bind} --port {port} --log {log}
-Restart=always
+{caps}Restart=always
 RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -91,16 +93,23 @@ WantedBy=multi-user.target
 
 def install_script(source, public_key, honeypot_code):
     """Script (sh, como root) que instala ou atualiza o sensor no servidor remoto."""
-    path, port = source["path"] or SENSOR_LOG, int(source["listen_port"])
+    path = source["path"] or SENSOR_LOG
+    ports = f2b_honeypot.parse_ports(source["listen_port"])
+    port = ",".join(str(p) for p in ports)
     logdir = os.path.dirname(path) if "/" in path else "/var/log/f2b-honeypot"
     q = shlex.quote
-    unit = UNIT.format(user=SENSOR_USER, dir=SENSOR_DIR, bind="0.0.0.0", port=port, log=path, logdir=logdir)
+    # porta abaixo de 1024 (ex.: 23, 445) precisa so desta capacidade; o usuario continua sem root
+    caps = ("AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"
+            if ports[0] < 1024 else "")
+    unit = UNIT.format(user=SENSOR_USER, dir=SENSOR_DIR, bind="0.0.0.0", port=port, log=path, logdir=logdir,
+                       caps=caps)
     code64 = base64.b64encode(honeypot_code.encode("utf-8")).decode("ascii")
     unit64 = base64.b64encode(unit.encode("utf-8")).decode("ascii")
     keys64 = base64.b64encode((authorized_keys_line(public_key, path) + "\n").encode("ascii")).decode("ascii")
     return "\n".join([
         "set -e",
-        "U=%s; LOG=%s; LOGDIR=%s; DIR=%s; PORT=%d" % (SENSOR_USER, q(path), q(logdir), SENSOR_DIR, port),
+        "U=%s; LOG=%s; LOGDIR=%s; DIR=%s; PORTS=%s" % (SENSOR_USER, q(path), q(logdir), SENSOR_DIR,
+                                                       q(" ".join(str(p) for p in ports))),
         'fail() { echo "F2B-ERRO: $*"; exit 3; }',
         '[ "$(id -u)" = 0 ] || fail "precisa de root (use o root ou um usuario com sudo)"',
         'command -v python3 >/dev/null 2>&1 || fail "python3 nao encontrado (instale: apt install python3)"',
@@ -127,7 +136,7 @@ def install_script(source, public_key, honeypot_code):
         '  echo "F2B-ERRO: o servico f2b-honeypot nao subiu:"; journalctl -u f2b-honeypot -n 5 --no-pager -o cat; exit 4',
         "fi",
         'if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then',
-        '  ufw allow "$PORT/tcp" >/dev/null && echo "F2B-UFW"',
+        '  for P in $PORTS; do ufw allow "$P/tcp" >/dev/null; done && echo "F2B-UFW"',
         "fi",
         'echo "F2B-OK $(python3 -V 2>&1)"',
         ""])

@@ -59,6 +59,14 @@ PRIVATE_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
 MAX_BODY = 64 * 1024
 QUERY_TIMEOUT = 5.0  # o painel nao espera um roteador fora do ar pelo timeout inteiro do agente
 COOKIE = "f2b_session"
+# motivo de cada bloqueio no historico (grafico de estatisticas), na ordem das cores do painel
+REASONS = (
+    ("fail2ban", "kind = 'ban' AND jail NOT LIKE 'http:%'"),
+    ("http", "kind = 'ban' AND jail LIKE 'http:%' AND jail NOT LIKE 'http:combo:%' AND jail != 'http:honeypot'"),
+    ("combo", "kind = 'ban' AND jail LIKE 'http:combo:%'"),
+    ("honeypot", "kind = 'ban' AND jail = 'http:honeypot'"),
+    ("blacklist", "kind = 'bl-add'"),
+)
 OAUTH_COOKIE = "f2b_oauth"  # login com Google em andamento (so vale em /auth/google)
 SESSION_IDLE = 8 * 3600
 ROLE_RANK = {"leitura": 0, "operador": 1, "admin": 2}
@@ -305,19 +313,25 @@ class Panel:
         if jail:
             where += " AND jail = ?"
             args.append(jail)
-        counts = {k: [0, 0] for k, _ in keys}
-        sums = "SUM(kind IN ('ban', 'bl-add')), SUM(kind IN ('unban', 'bl-del'))"
+        width = len(REASONS) + 1
+        counts = {k: [0] * width for k, _ in keys}
+        sums = ", ".join(["SUM(%s)" % cond for _key, cond in REASONS] + ["SUM(kind IN ('unban', 'bl-del'))"])
         if country:  # o pais nao esta no historico: agrupa por IP e filtra aqui
             rows = self._events("SELECT %s, ip, %s FROM events WHERE %s GROUP BY 1, ip" % (bucket_sql, sums, where),
                                 tuple(args))
-            rows = [(k, b, u) for k, ip, b, u in rows if (self.country(ip) or "??") == country]
+            rows = [(r[0],) + tuple(r[2:]) for r in rows if (self.country(r[1]) or "??") == country]
         else:
             rows = self._events("SELECT %s, %s FROM events WHERE %s GROUP BY 1" % (bucket_sql, sums, where), tuple(args))
-        for k, b, u in rows:
-            if k in counts:
-                counts[k][0] += b or 0
-                counts[k][1] += u or 0
-        return start, [{"ts": ts, "blocks": counts[k][0], "unblocks": counts[k][1]} for k, ts in keys]
+        for r in rows:
+            if r[0] in counts:
+                for i, v in enumerate(r[1:]):
+                    counts[r[0]][i] += v or 0
+        series = []
+        for k, ts in keys:
+            c = counts[k]
+            reasons = {key: c[i] for i, (key, _cond) in enumerate(REASONS)}
+            series.append({"ts": ts, "blocks": sum(reasons.values()), "unblocks": c[-1], "reasons": reasons})
+        return start, series
 
     def stats(self, hours, country=None, jail=None):
         now = int(time.time())

@@ -22,6 +22,8 @@ import sqlite3
 import threading
 import time
 
+import f2b_honeypot
+
 ROLES = ("leitura", "operador", "admin")
 ROLE_LABEL = {"leitura": "somente leitura", "operador": "operador", "admin": "administrador"}
 PBKDF2_ITER = 200000
@@ -77,7 +79,7 @@ SETTINGS = {
     "ai_budget_usd": ("float", 0.5, 0.05, 20, "gasto maximo por rodada (US$)"),
     # honeypot (f2b_honeypot.py): porta que ninguem legitimo usa; quem conecta e bloqueado
     "honeypot_enabled": ("bool", False, None, None, "honeypot ligado"),
-    "honeypot_port": ("int", 8888, 1024, 65535, "porta do honeypot"),
+    "honeypot_port": ("ports", "8888", None, None, "portas do honeypot (ex.: 8888, 2323, 3389)"),
     "honeypot_mode": ("choice", "bloquear", ("observar", "bloquear"), None, "honeypot: bloquear ou so registrar"),
     "honeypot_block_time": ("duration", "7d", None, None, "bloqueio de quem conecta no honeypot (ex.: 7d)"),
 }
@@ -382,6 +384,8 @@ class ConfigStore:
             if row["key"] in SETTINGS:
                 try:
                     values[row["key"]] = json.loads(row["value"])
+                    if SETTINGS[row["key"]][0] == "ports":  # ate a 2.13 era uma porta so (numero)
+                        values[row["key"]] = f2b_honeypot.format_ports(values[row["key"]])
                 except ValueError:
                     pass
         return values
@@ -419,6 +423,11 @@ class ConfigStore:
                 value = sorted({str(i).strip() for i in items if str(i).strip()})
                 if len(value) > 50 or not all(LOG_PATH_RE.match(v) and ".." not in v.split("/") for v in value):
                     raise ValueError
+            elif kind == "ports":
+                try:
+                    value = f2b_honeypot.format_ports(value)
+                except ValueError as e:
+                    raise StoreError("%s: %s" % (label, e))
             elif kind == "token":
                 value = str(value or "").strip()
                 if not re.match(r"^[A-Za-z0-9._:-]{1,80}$", value):
@@ -567,8 +576,14 @@ class ConfigStore:
 
     # -- fontes externas de fail2ban (outros servidores, via SSH) ----------------------
     def sources(self):
-        return [dict(r, enabled=bool(r["enabled"]))
-                for r in self.query("SELECT * FROM sources ORDER BY created_at, name")]
+        out = []
+        for r in self.query("SELECT * FROM sources ORDER BY created_at, name"):
+            try:  # ate a 2.13 era uma porta so; a coluna guarda a lista "8888,2323"
+                ports = f2b_honeypot.format_ports(r["listen_port"])
+            except ValueError:
+                ports = "8888"
+            out.append(dict(r, enabled=bool(r["enabled"]), listen_port=ports))
+        return out
 
     def get_source(self, sid):
         for s in self.sources():
@@ -608,11 +623,12 @@ class ConfigStore:
         try:
             port = int(field("port", "22") or 22)
             interval = int(field("interval", "300") or 300)
-            listen_port = int(field("listen_port", "8888") or 8888) if kind == "honeypot" else 8888
         except ValueError:
             raise StoreError("porta ou intervalo invalido")
-        if not 1024 <= listen_port <= 65535:
-            raise StoreError("porta do honeypot fora do intervalo (1024-65535)")
+        try:
+            listen_port = f2b_honeypot.format_ports(field("listen_port", "8888") or "8888") if kind == "honeypot" else "8888"
+        except ValueError as e:
+            raise StoreError("portas do honeypot: %s" % e)
         if not 1 <= port <= 65535 or not 60 <= interval <= 3600:
             raise StoreError("porta (1-65535) ou intervalo (60-3600 s) fora do intervalo")
         jails = "" if kind != "ssh" else ",".join(sorted({j for j in re.split(r"[,\s]+", field("jails")) if j}))

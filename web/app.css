@@ -245,9 +245,12 @@ dialog::backdrop { background: rgba(0, 0, 0, .45); }
 .toast.bad { background: var(--bad); color: #fff; }
 
 /* estatisticas: cores das series (paleta de referencia, validada para luz e escuro) */
-.viz-root, .chart-tip, .verdict, .table { --series-1: #2a78d6; --series-2: #eb6834; }
+.viz-root, .chart-tip, .verdict, .table { --series-1: #2a78d6; --series-2: #eb6834;
+  /* motivo do bloqueio (ordem fixa da paleta categorica; validada em claro e escuro) e desbloqueio em cinza neutro */
+  --r-fail2ban: #257de0; --r-http: #f47230; --r-combo: #00b894; --r-honeypot: #f2a600; --r-blacklist: #ee7fac; --r-unblock: #8a94a0; }
 @media (prefers-color-scheme: dark) {
-  .viz-root, .chart-tip, .verdict, .table { --series-1: #3987e5; --series-2: #d95926; }
+  .viz-root, .chart-tip, .verdict, .table { --series-1: #3987e5; --series-2: #d95926;
+    --r-fail2ban: #338ced; --r-http: #e76624; --r-combo: #00a888; --r-honeypot: #d28e05; --r-blacklist: #e24d8b; --r-unblock: #6f7a87; }
 }
 .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .segmented button { border: 0; background: var(--surface); color: var(--muted); font: inherit; font-weight: 600; padding: 7px 12px; cursor: pointer; }
@@ -293,6 +296,19 @@ details.history ul { margin: 4px 0 0; padding-left: 16px; }
 .chart .l1, .chart .l2 { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chart .l1 { stroke: var(--series-1); }
 .chart .l2 { stroke: var(--series-2); }
+.chart .r-fail2ban, .swatch.r-fail2ban { fill: var(--r-fail2ban); background: var(--r-fail2ban); }
+.chart .r-http, .swatch.r-http { fill: var(--r-http); background: var(--r-http); }
+.chart .r-combo, .swatch.r-combo { fill: var(--r-combo); background: var(--r-combo); }
+.chart .r-honeypot, .swatch.r-honeypot { fill: var(--r-honeypot); background: var(--r-honeypot); }
+.chart .r-blacklist, .swatch.r-blacklist { fill: var(--r-blacklist); background: var(--r-blacklist); }
+.chart .r-unblock, .swatch.r-unblock { fill: var(--r-unblock); background: var(--r-unblock); }
+.chart .seg { stroke: var(--surface); stroke-width: 1; }
+.chart .area { stroke: var(--surface); stroke-width: 1; }
+.chart .l-unblock { fill: none; stroke: var(--r-unblock); stroke-width: 2; stroke-dasharray: 5 3; stroke-linejoin: round; }
+.chart .l-halo { fill: none; stroke: var(--surface); stroke-width: 5; stroke-linejoin: round; stroke-linecap: round; }
+.legend-row { flex-wrap: wrap; }
+.legend-item.off { opacity: .4; }
+.chart-tip .tip-total { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; }
 
 /* login, usuario logado e formularios de configuracao */
 .login-page { display: grid; place-items: center; min-height: 100vh; padding: 16px; }

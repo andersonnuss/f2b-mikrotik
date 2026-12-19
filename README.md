@@ -246,7 +246,7 @@ Erros comuns: `Invalid API key` ou `Please run /login` (falta autenticar: chave 
 
 ### Honeypot (porta isca)
 
-Uma porta que nenhum serviço legítimo usa (padrão **8888**). O agente a abre neste servidor e **registra toda conexão** que chega:
+Uma ou mais portas que nenhum serviço legítimo usa (padrão **8888**). O agente as abre neste servidor e **registra toda conexão** que chega:
 - o IP e a porta de origem;
 - o que o visitante mandou:
   - **HTTP**: método, caminho, Host e User-Agent (e recebe um 404 genérico);
@@ -257,11 +257,11 @@ Uma porta que nenhum serviço legítimo usa (padrão **8888**). O agente a abre 
 
 Em seguida, **bloqueia o IP nos MikroTiks** em 1 a 2 s, como `http:honeypot` (padrão: 7 dias, dobrando na reincidência).
 
-Para ativar, vá em **Configurações → Honeypot**: ligue, escolha a porta (1024 a 65535), o que fazer ao receber uma conexão (bloquear ou só registrar) e o tempo de bloqueio. O agente abre, troca ou fecha a porta sem reiniciar. O endereço de escuta fica em `[honeypot] bind` no `config.ini` (padrão `0.0.0.0`; use `::` para IPv4 e IPv6).
+Para ativar, vá em **Configurações → Honeypot**: ligue, informe as portas separadas por vírgula (até 20, de 1 a 65535; ex.: `8888, 2323, 3389, 5900`), o que fazer ao receber uma conexão (bloquear ou só registrar) e o tempo de bloqueio. O agente abre, troca ou fecha as portas sem reiniciar. Só as portas que mudaram são abertas ou fechadas. Cada porta tem a sua thread: uma porta que não abre, por já estar em uso por outro serviço (SSH, 80/443, a porta do painel), aparece como falha e as outras seguem funcionando. O endereço de escuta fica em `[honeypot] bind` no `config.ini` (padrão `0.0.0.0`; use `::` para IPv4 e IPv6).
 
 **A porta precisa estar exposta na internet:**
-- **servidor com IP público:** libere a porta no firewall do servidor (ex.: `ufw allow 8888/tcp`);
-- **servidor atrás do MikroTik:** encaminhe a porta da WAN para o servidor (dst-nat). A regra pronta está no `mikrotik-setup.rsc` (item 6):
+- **servidor com IP público:** libere as portas no firewall do servidor (ex.: `ufw allow 8888/tcp`, uma linha por porta);
+- **servidor atrás do MikroTik:** encaminhe as portas da WAN para o servidor (dst-nat; em `dst-port` vale uma lista, como `8888,2323,3389`, e sem `to-ports` cada uma vai para a mesma porta no servidor). A regra pronta está no `mikrotik-setup.rsc` (item 6):
   ```
   /ip firewall nat add chain=dstnat in-interface-list=WAN protocol=tcp dst-port=8888 action=dst-nat to-addresses=IP-DO-SERVIDOR to-ports=8888 comment="f2b-mikrotik: honeypot"
   ```
@@ -287,7 +287,7 @@ O comando encerra o bloqueio por ataque web, honeypot ou retenção. Com o servi
 Um servidor em outro lugar (por exemplo, um VPS em São Francisco) também pode ser isca. Nele roda só o honeypot, em **modo sensor**: um serviço pequeno, sem banco e sem acesso aos MikroTiks, que grava cada conexão como uma linha JSON em `/var/log/f2b-honeypot/hits.jsonl`. O agente central lê esse arquivo por SSH em tempo real (`tail -F`, como os logs do nginx) e **decide aqui**: whitelist, IPs de saída da rede, modo (bloquear ou só registrar) e tempo de bloqueio são os mesmos do honeypot local. Só a central bloqueia.
 
 **Instalação pelo painel (senha de uso único):**
-1. Em **Fontes → Cadastrar fonte**, escolha **honeypot remoto**, dê um nome (ex.: `sf`), o IP do servidor e a porta do honeypot (padrão 8888, de 1024 a 65535). Não há usuário SSH a informar: o agente lê o sensor sempre com o usuário `f2bhp`, criado pela instalação.
+1. Em **Fontes → Cadastrar fonte**, escolha **honeypot remoto**, dê um nome (ex.: `sf`), o IP do servidor e as portas do honeypot (padrão 8888; várias separadas por vírgula, até 20, de 1 a 65535). Portas abaixo de 1024 (ex.: 23, 445) funcionam: a instalação dá ao serviço só a capacidade `CAP_NET_BIND_SERVICE`, e o usuário `f2bhp` continua sem root. Não há usuário SSH a informar: o agente lê o sensor sempre com o usuário `f2bhp`, criado pela instalação.
 2. Ao salvar, o painel pede o usuário e a senha de um administrador do servidor: o root, ou um usuário com sudo, como o `kali` quando o root não entra direto (a mesma senha vale para o sudo). O painel entra **uma única vez**, por SSH com senha, e:
    - instala o `f2b_honeypot.py` em `/opt/f2b-honeypot` e o serviço `f2b-honeypot` (systemd, usuário `f2bhp`, sem privilégios);
    - cria o usuário `f2bhp` e grava em `~f2bhp/.ssh/authorized_keys` a chave do agente **presa ao comando** `tail -n 1000 -F` do arquivo do sensor (mesmo que a chave vaze, ela só lê esse arquivo);
@@ -295,7 +295,7 @@ Um servidor em outro lugar (por exemplo, um VPS em São Francisco) também pode 
    - grava a chave do servidor no `known_hosts` do agente.
 3. A senha não é gravada em lugar nenhum (banco, log ou auditoria). Dali em diante o agente entra só com a chave. A instalação fica na auditoria (`fonte.sensor_instalado` ou `fonte.sensor_falhou`).
 
-Requisitos no servidor remoto: Linux com systemd e `python3`, e login por senha liberado no SSH durante a instalação (depois pode desligar). Libere a porta do honeypot também no firewall do provedor, se houver. Para **atualizar** o sensor depois de atualizar o f2b-mikrotik, use **Instalar** de novo na linha da fonte.
+Requisitos no servidor remoto: Linux com systemd e `python3`, e login por senha liberado no SSH durante a instalação (depois pode desligar). Libere as portas do honeypot também no firewall do provedor, se houver (o `ufw` do servidor é liberado pela instalação, porta a porta). Para **atualizar** o sensor depois de atualizar o f2b-mikrotik, use **Instalar** de novo na linha da fonte.
 
 **Sem senha (manual):** como root no servidor remoto, copie o `f2b_honeypot.py` para `/opt/f2b-honeypot/` e:
 ```bash
@@ -303,7 +303,7 @@ useradd --system --create-home --home-dir /var/lib/f2b-honeypot --shell /bin/sh 
 install -d -o f2bhp -m 750 /var/log/f2b-honeypot
 install -d -o f2bhp -m 700 ~f2bhp/.ssh
 # cole em ~f2bhp/.ssh/authorized_keys a linha mostrada na aba Fontes (honeypot remoto)
-# serviço: ExecStart=/usr/bin/env python3 /opt/f2b-honeypot/f2b_honeypot.py --sensor --port 8888 --log /var/log/f2b-honeypot/hits.jsonl, User=f2bhp
+# serviço: ExecStart=/usr/bin/env python3 /opt/f2b-honeypot/f2b_honeypot.py --sensor --port 8888,2323 --log /var/log/f2b-honeypot/hits.jsonl, User=f2bhp
 ```
 
 **Na tela:** a fonte mostra se o sensor está conectado e as conexões das últimas 24 h. No quadro **Honeypot** (Ataques web), a coluna **onde** diz se a conexão chegou neste servidor ou em qual sensor, e o status lista os sensores. O bloqueio aparece como `http:honeypot`, com origem `honeypot@sf:8888`. Se o SSH cair, o sensor continua gravando; ao reconectar, o agente relê as últimas 1000 linhas e pula as que já tinha. Registros mais antigos que o tempo de bloqueio do honeypot são só registrados. Uma queda do sensor aparece nos alertas da visão geral.
@@ -422,7 +422,7 @@ As credenciais ficam no `config.ini` e não no painel pelo mesmo motivo dos cami
   - **exportação** em CSV ou JSON do que está filtrado na tela, registrada na auditoria;
   - a blacklist, com o formulário para incluir e o botão **Importar reincidentes**;
   - o **cadastro da whitelist** (incluir com descrição e remover; só administrador), com os IPs de saída da rede que também são protegidos.
-- **Estatísticas:** bloqueios e desbloqueios por hora (24 h e 7 dias) ou por dia (30 dias, 90 dias e 1 ano), com filtro de país e de jail no gráfico. Também os IPs mais bloqueados, os bloqueios por país e por jail, e os últimos eventos.
+- **Estatísticas:** bloqueios e desbloqueios por hora (24 h e 7 dias) ou por dia (30 dias, 90 dias e 1 ano), com filtro de país e de jail no gráfico. Os bloqueios aparecem empilhados por **motivo**, cada um com a sua cor: fail2ban (SSH e outras jails), ataques web, regras combinadas, honeypot e blacklist. Os desbloqueios ficam em cinza ao lado. A legenda mostra o total de cada motivo no período, e o tooltip e a tabela, o detalhe de cada hora ou dia. Também os IPs mais bloqueados, os bloqueios por país e por jail, e os últimos eventos.
 - **Roteadores:** cadastrar, editar, testar a conexão e excluir MikroTiks. Todos recebem os mesmos bloqueios.
 - **Ataques web:** detecções nos logs do nginx, regras, sugestões da triagem por IA, logs acompanhados, IPs bloqueados por ataque web (com o botão **Liberar**), os IPs com mais detecções e as últimas detecções, com filtros por período, regra, servidor e texto. Veja [Ataques web](#ataques-web-logs-do-nginx).
 - **Fontes:** cadastrar, testar e excluir as [fontes externas](#fontes-externas-outros-servidores-com-fail2ban) e os logs do nginx de outros servidores, com a situação de cada um e as instruções de acesso.
