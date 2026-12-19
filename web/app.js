@@ -682,6 +682,9 @@ function renderCheck(c) {
       + `<details class="history"><summary class="muted small">últimos eventos</summary><ul>${h.recent.map((ev) =>
         `<li>${fmtTs(ev.ts)} ${kindBadge(ev.kind)} <span class="muted small">${esc(ev.jail)}${c.is_network ? ` · ${esc(ev.ip)}` : ""}</span></li>`).join("")}</ul></details>`);
   } else facts.push("Histórico: nunca foi bloqueado.");
+  if (c.own_ip) {
+    facts.push(`<strong>IP de saída da própria rede</strong> (${esc(c.own_ip.join(", "))}): nunca é bloqueado pelo honeypot, pelas regras de ataque web nem pelas regras combinadas.`);
+  }
   if (c.whitelist.length) {
     facts.push(`Na <strong>whitelist</strong> (${c.whitelist.map(relText).join(", ")}): o agente nunca bloqueia este endereço.`);
   }
@@ -1014,15 +1017,17 @@ function renderHoneypot(hp) {
     : `· porta <span class="mono">${esc(hp.bind)}:${hp.port}</span>, ${hp.mode === "bloquear" ? `bloqueia por ${esc(hp.block_time)}` : "só registra"} · `
       + (h && h.fails ? `<span class="st st-bad">falhando</span> ${esc(h.last_error)}` : (h ? '<span class="st st-ok">ouvindo</span>' : "iniciando…"))
       + ` · ${hp.totals.n} conexão(ões) de ${hp.totals.ips} IP(s), ${hp.totals.blocked} bloqueado(s) no período`;
+  const shown = new Set(); // um botao por IP (na linha mais recente)
   $("#hp-hits").innerHTML = hp.hits.length
-    ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>protocolo</th><th>site (Host / SNI)</th><th>o que mandou</th><th>resultado</th></tr></thead><tbody>"
+    ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>protocolo</th><th>site (Host / SNI)</th><th>o que mandou</th><th>resultado</th><th></th></tr></thead><tbody>"
       + hp.hits.map((x) => {
         const [cls, label] = HP_OUTCOME[x.outcome] || ["", x.outcome];
         const what = x.protocol === "http" ? `${x.method} ${x.path}` : x.detail;
         return `<tr><td class="nowrap small">${fmtTs(x.ts)}</td><td>${ipCell(x.ip, null)}</td><td class="nowrap">${countryLabel(x.country)}</td>
           <td><span class="pill">${esc(x.protocol)}</span></td><td class="mono small">${x.host ? esc(x.host) : '<span class="muted">—</span>'}</td>
           <td class="mono small req" title="${esc(what)}${x.ua ? ` · ${esc(x.ua)}` : ""}">${esc(what.slice(0, 90))}${x.ua ? `<div class="muted">${esc(x.ua.slice(0, 60))}</div>` : ""}</td>
-          <td class="nowrap"><span class="st ${cls}">${esc(label)}</span>${x.reason ? ` <span class="muted small">${esc(x.reason)}</span>` : ""}</td></tr>`;
+          <td class="nowrap"><span class="st ${cls}">${esc(label)}</span>${x.reason ? ` <span class="muted small">${esc(x.reason)}</span>` : ""}</td>
+          <td>${x.active && can("operador") && !shown.has(x.ip) && shown.add(x.ip) ? `<button type="button" class="btn small" data-act="http-release" data-ip="${esc(x.ip)}">Liberar</button>` : ""}</td></tr>`;
       }).join("") + "</tbody>"
     : `<tbody><tr><td class="empty">${hp.enabled ? "nenhuma conexão no período" : "honeypot desligado"}</td></tr></tbody>`;
 }
@@ -1526,6 +1531,12 @@ function renderSettings() {
         <span class="nowrap">· ${esc(w.created_by || "?")} em ${fmtTs(w.created_at)}</span></span>
       <button type="button" class="btn small" data-wl-del="${esc(w.entry)}">Remover</button>
     </div>`).join("")}</div>` : '<p class="muted small">vazia: o agente pode bloquear qualquer IP</p>';
+  const own = (settingsData.own_ips || {}).ips || {};
+  $("#own-ips").innerHTML = Object.keys(own).length
+    ? `<div class="bl-list">${Object.entries(own).map(([ip, origins]) => `<div class="bl-item"><span class="mono">${esc(ip)}</span>
+        <span class="muted small bl-comment">${esc(origins.join(", "))}</span></div>`).join("")}</div>
+      <p class="muted small">Atualizado ${fmtTs(settingsData.own_ips.ts)}; o agente confere a cada 10 minutos.</p>`
+    : '<p class="muted small">Nenhum ainda. O agente consulta os MikroTiks e este servidor a cada 10 minutos.</p>';
 }
 
 sform.addEventListener("submit", async (ev) => {

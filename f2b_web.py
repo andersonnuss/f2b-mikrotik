@@ -588,6 +588,8 @@ class Panel:
                   "blacklist": {"ok": bl["ok"], "error": bl["error"], "matches": []},
                   "desired": [], "routers": [], "country_info": self.country_info(target),
                   "history": self.history(target), "meta": self.meta(), "hold": None}
+        own = (self.store.get_meta_json("own_ips", {}) or {}).get("ips", {})
+        result["own_ip"] = own.get(str(target)) if not core.is_network(target) else None
         if not core.is_network(target):
             web = next((r for r in self.store.http_blocks_active() if r["ip"] == str(target)), None)
             result["honeypot"] = self.store.honeypot_hits(0, 5, str(target))
@@ -963,8 +965,10 @@ class Panel:
     def honeypot_info(self, since):
         s = self.agent.settings
         hits = self.store.honeypot_hits(since, 200)
+        active = {r["ip"] for r in self.store.http_blocks_active() if r["rule"] == "honeypot"}
         for h in hits:
             h["country"] = self.country(h["ip"])
+            h["active"] = h["ip"] in active
         totals = self.store.query("SELECT COUNT(*) AS n, COUNT(DISTINCT ip) AS ips, "
                                   "COUNT(DISTINCT CASE WHEN outcome = 'bloqueado' THEN ip END) AS blocked "
                                   "FROM honeypot_hits WHERE ts >= ?", (since,))[0]
@@ -1223,6 +1227,7 @@ class Panel:
                                "options": list(v[2]) if v[0] == "choice" else None, "label": v[4]}
                            for k, v in f2b_store.SETTINGS.items()},
                 "whitelist": self.store.whitelist(),
+                "own_ips": self.store.get_meta_json("own_ips", {}) or {},
                 "readonly": {"address_list": self.agent.list_name, "comment_prefix": self.agent.prefix,
                              "fail2ban_log": self.agent.f2b_log, "config_db": self.store.path,
                              "events_db": self.agent.events_db, "nginx": " ".join(self.agent.nginx_cmd),

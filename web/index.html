@@ -357,6 +357,9 @@
               <button class="btn primary" type="submit">Incluir</button>
             </form>
             <div id="wl-admin"></div>
+            <h2 class="mt">IPs de saída da rede <span class="muted small">(protegidos automaticamente)</span></h2>
+            <p class="muted small">IPs públicos dos MikroTiks (interfaces e IP Cloud) e deste servidor. Uma conexão vinda deles (por exemplo, um teste de dentro da rede que sai pelo NAT) nunca é bloqueada pelo honeypot, pelas regras de ataque web nem pelas combinadas. Se algum já estiver bloqueado, é liberado na hora.</p>
+            <div id="own-ips"></div>
           </div>
           <div class="card mt">
             <div class="chart-head"><h2>Logs HTTP desta máquina</h2>

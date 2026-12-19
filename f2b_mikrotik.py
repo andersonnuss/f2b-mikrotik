@@ -60,7 +60,7 @@ import f2b_http
 import f2b_sources
 import f2b_store
 
-__version__ = "2.10.0"
+__version__ = "2.11.0"
 
 log = logging.getLogger("f2b-mikrotik")
 
@@ -574,6 +574,10 @@ class Agent:
         self._sources_sig = None
         self._source_next = {}  # proxima leitura de cada fonte (relogio monotonico)
         self._sources_changed = threading.Event()
+        # IPs publicos da propria rede (WAN dos MikroTiks, /ip cloud, este servidor): nunca bloqueados
+        # automaticamente. Descobertos a cada 10 min; os ultimos conhecidos valem desde a partida.
+        self.own_ips = (self.store.get_meta_json("own_ips", {}) or {}).get("ips", {})
+        self._own_ips_now = threading.Event()
         # ataques web: logs HTTP locais ([http] logs) e remotos (fontes do tipo http)
         self.http_logs = [x.strip() for x in cfg["http"].get("logs", "").split(",") if x.strip()]  # do config.ini
         self.http_name = cfg["http"].get("name", "").strip() or "local"
@@ -622,6 +626,8 @@ class Agent:
         self.families = [4, 6] if settings["ipv6"] else [4]
         self.events_retention = int(settings["events_retention_days"])
         self.f2b = Fail2ban(self.f2b_client, parse_list(settings["jails"]))
+        if routers != getattr(self, "routers", None):
+            self._own_ips_now.set()  # roteador novo ou alterado: descobre os IPs de saida de novo
         self.routers = routers
         sources_sig = json.dumps(sources, sort_keys=True, default=str)
         if sources_sig != self._sources_sig:  # fonte nova ou alterada: le de novo ja
@@ -702,6 +708,92 @@ class Agent:
                 return True
         return False
 
+    def _protected(self, ip, entry):
+        """Motivo para nunca bloquear automaticamente este IP (ou None): rede privada, Cloudflare,
+        whitelist, IP de saida da propria rede ou IPv6 desativado."""
+        reason = f2b_http.proxy_kind(ip)
+        if reason:
+            return reason
+        if entry is None or self._whitelisted(entry):
+            return "whitelist"
+        if str(entry) in self.own_ips:
+            return "IP de saída da rede"
+        return None if entry.version in self.families else "IPv6 desativado"
+
+    # -- IPs de saida da propria rede ----------------------------------------------------
+    def discover_own_ips(self):
+        """Pergunta aos MikroTiks (enderecos publicos das interfaces e /ip cloud) e a este servidor
+        quais sao os IPs publicos da rede. Bloqueio ativo de um deles e liberado na hora."""
+        found, errors = {}, []
+
+        def add(text, origin):
+            try:
+                addr = ipaddress.ip_address(str(text).split("/")[0].strip())
+            except ValueError:
+                return
+            if addr.is_global:
+                found.setdefault(str(addr), [])
+                if origin not in found[str(addr)]:
+                    found[str(addr)].append(origin)
+
+        for router in self.routers:
+            if not router["enabled"]:
+                continue
+            try:
+                with self.api(router) as api:
+                    for path in ("/ip/address/print", "/ipv6/address/print"):
+                        try:
+                            res, _ = api.talk([path, "=.proplist=address,disabled"])
+                        except RouterOSTrap:
+                            continue  # sem IPv6 no roteador
+                        for row in res:
+                            if row.get("disabled") != "true":
+                                add(row.get("address", ""), "MikroTik %s" % router["name"])
+                    try:
+                        res, _ = api.talk(["/ip/cloud/print"])
+                        for row in res:
+                            add(row.get("public-address", ""), "MikroTik %s (ip cloud)" % router["name"])
+                    except RouterOSTrap:
+                        pass
+            except (RouterOSError, OSError) as e:
+                errors.append(router["name"])
+                log.debug("IPs de saida: MikroTik [%s] indisponivel: %s", router["name"], e)
+        try:
+            out = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True, text=True, timeout=5).stdout
+            for m in re.finditer(r"\binet6? ([0-9a-fA-F:.]+)/", out):
+                add(m.group(1), "este servidor")
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if errors:  # roteador fora do ar: mantem o que ele tinha informado antes
+            for ip, origins in self.own_ips.items():
+                for origin in origins:
+                    if any(origin.startswith("MikroTik %s" % n) for n in errors):
+                        found.setdefault(ip, [])
+                        if origin not in found[ip]:
+                            found[ip].append(origin)
+        if found != self.own_ips:
+            log.info("IPs de saida da rede (protegidos): %s", ", ".join(sorted(found)) or "nenhum")
+        self.own_ips = found
+        try:
+            self.store.set_meta("own_ips", json.dumps({"ts": int(time.time()), "ips": found}))
+            for blk in self.store.http_blocks_active():
+                if blk["ip"] in found and self.store.http_release(blk["ip"], "agente", "",
+                                                                  "IP de saída da própria rede"):
+                    log.warning("LIBERADO %s: e IP de saida da propria rede (%s)", blk["ip"], ", ".join(found[blk["ip"]]))
+                    self._sources_changed.set()
+        except sqlite3.Error as e:
+            log.debug("falha ao gravar os IPs de saida: %s", e)
+        return found
+
+    def _own_ips_loop(self):
+        while not self._stop:
+            try:
+                self.discover_own_ips()
+            except Exception:
+                log.exception("erro ao descobrir os IPs de saida da rede")
+            self._own_ips_now.wait(600)
+            self._own_ips_now.clear()
+
     def _blacklist(self):
         """Blacklist ativa (do banco): {chave: (ip_ou_rede, {"blacklist"})}."""
         result = {}
@@ -769,11 +861,7 @@ class Agent:
     def on_detection(self, det):
         """Uma regra disparou: registra e, se a regra manda bloquear, bloqueia nos MikroTiks."""
         entry = normalize_ip(det["ip"])
-        why_not = f2b_http.proxy_kind(det["ip"])
-        if why_not is None and (entry is None or self._whitelisted(entry)):
-            why_not = "whitelist"
-        if why_not is None and entry.version not in self.families:
-            why_not = "IPv6 desativado"
+        why_not = self._protected(det["ip"], entry)
         if det["action"] == "bloquear" and why_not:
             det["action"] = "alertar"
             det["reason"] += " (não bloqueado: %s)" % why_not
@@ -811,8 +899,7 @@ class Agent:
             key = str(entry)
             if any(r["ip"] == key for r in self.store.http_blocks_active()):
                 return None  # ja bloqueado
-            protected = f2b_http.proxy_kind(ip) or ("whitelist" if self._whitelisted(entry) else None) \
-                or (None if entry.version in self.families else "IPv6 desativado")
+            protected = self._protected(ip, entry)
             now = int(time.time())
             terms = self.store.ip_terms(key, now - max(c["window"] for c in combos))
             hits = []
@@ -1013,7 +1100,7 @@ class Agent:
         candidates = []
         for c in self.analyzer.take_candidates(int(s["ai_min_requests"]), int(s["ai_max_ips"]) * 3, exclude):
             entry = normalize_ip(c["ip"])
-            if entry is None or f2b_http.proxy_kind(c["ip"]) or self._whitelisted(entry):
+            if self._protected(c["ip"], entry):
                 continue  # nunca sugerimos bloquear proxy, rede privada ou whitelist
             candidates.append(c)
         candidates = candidates[:int(s["ai_max_ips"])]
@@ -1101,8 +1188,7 @@ class Agent:
         """Alguem conectou no honeypot: registra e bloqueia o IP (salvo whitelist, rede privada e Cloudflare)."""
         ip, now = info["ip"], int(time.time())
         entry = normalize_ip(ip)
-        protected = f2b_http.proxy_kind(ip) or ("whitelist" if entry is None or self._whitelisted(entry) else None) \
-            or (None if entry.version in self.families else "IPv6 desativado")
+        protected = self._protected(ip, entry)
         outcome = "protegido" if protected else (
             "observado" if self.settings["honeypot_mode"] == "observar" or self.dry_run else "bloqueado")
         try:
@@ -1535,6 +1621,7 @@ class Agent:
         threading.Thread(target=self._poll_sources, daemon=True, name="fontes").start()
         threading.Thread(target=self._watch_local_http, daemon=True, name="http-local").start()
         threading.Thread(target=self._ai_loop, daemon=True, name="ia").start()
+        threading.Thread(target=self._own_ips_loop, daemon=True, name="ips-saida").start()
         self._sync_http_sources()
         self._sync_honeypot()
         self.audit("agente.iniciado", __version__, {"roteadores": self.describe_routers()})
@@ -1734,6 +1821,8 @@ def main():
     mode.add_argument("--once", action="store_true", help="faz uma sincronizacao e sai (modo cron)")
     mode.add_argument("--test", action="store_true", help="testa fail2ban e roteador sem alterar nada")
     mode.add_argument("--flush", action="store_true", help="remove do roteador todas as entradas do agente")
+    mode.add_argument("--release", metavar="IP",
+                      help="libera um IP bloqueado por ataque web ou honeypot (sem precisar do painel)")
     mode.add_argument("--test-ai", action="store_true",
                       help="testa o claude CLI da triagem por IA com uma amostra conhecida e grava no registro")
     mode.add_argument("--reset-password", metavar="USUARIO",
@@ -1754,6 +1843,8 @@ def main():
         return reset_password(agent, args.reset_password)
     if args.test_ai:
         sys.exit(0 if test_ai(agent) else 1)
+    if args.release:
+        sys.exit(release_cli(agent, args.release))
 
     lock = acquire_lock(cfg["agent"].get("lockfile"))  # noqa: F841 (mantem a trava ate o fim)
 
@@ -1770,6 +1861,24 @@ def main():
                  ",".join(sorted(agent.f2b.jails)) or "todas", " [DRY-RUN]" if agent.dry_run else "")
         log.info("roteadores: %s", agent.describe_routers())
         agent.run_forever()
+
+
+def release_cli(agent, text):
+    """--release IP: encerra o bloqueio por ataque web/honeypot; o agente em execucao tira dos MikroTiks."""
+    entry = normalize_ip(text)
+    if entry is None or is_network(entry):
+        print("informe um IP valido")
+        return 2
+    ip = str(entry)
+    web = agent.store.http_release(ip, "linha de comando", "", "liberado pela linha de comando")
+    hold = agent.store.hold_release(ip, "linha de comando", "", "liberado pela linha de comando")
+    if not (web or hold):
+        print("%s nao esta bloqueado por ataque web, honeypot nem retencao" % ip)
+        print("(se veio do fail2ban ou da blacklist, desbana no fail2ban ou remova da blacklist)")
+        return 1
+    print("%s liberado. Com o servico rodando, sai dos MikroTiks em 1 a 2 s." % ip)
+    print("Para nao ser bloqueado de novo, inclua-o na whitelist (Configuracoes -> Whitelist).")
+    return 0
 
 
 if __name__ == "__main__":

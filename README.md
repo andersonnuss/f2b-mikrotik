@@ -151,7 +151,14 @@ Regras para saber:
 
 Na primeira vez, já vêm cadastradas, **em observação**, cinco sugestões. Em quem atualiza da 2.8, as regras que estavam ativas ficam em bloqueio e as inativas, desligadas. As sugestões são: `varredura-exploracao` (sondagem E injeção), `exploracao-ruidosa` (injeção E (malformada OU erros)), `scanner-ativo` (scanner E (sondagem OU injeção)), `forca-bruta-reconhecimento` (login E (sondagem OU scanner)) e `varredura-completa` (sondagem E injeção E erros).
 
-**Nunca bloqueados automaticamente:** IPs da whitelist, redes privadas e as redes da **Cloudflare**. A detecção é registrada com o motivo, por exemplo "não bloqueado: cloudflare".
+**Nunca bloqueados automaticamente:** IPs da whitelist, redes privadas, as redes da **Cloudflare** e os **IPs de saída da própria rede** (veja abaixo). A detecção é registrada com o motivo, por exemplo "não bloqueado: cloudflare".
+
+**IPs de saída da própria rede:** a cada 10 minutos (e quando um MikroTik é incluído ou alterado), o agente descobre sozinho os IPs públicos da rede:
+- os endereços públicos das interfaces de cada MikroTik (`/ip address` e `/ipv6 address`, só os ativos);
+- o IP do **IP Cloud** de cada MikroTik (o IP público real, mesmo atrás de outro modem);
+- os endereços públicos deste servidor (`ip addr`).
+
+Uma conexão vinda deles nunca é bloqueada pelo honeypot, pelas regras de ataque web nem pelas regras combinadas. É o caso de um teste feito de dentro da rede que sai pelo NAT e volta pelo IP público. Se algum desses IPs já estiver bloqueado, o agente o libera na hora e registra na auditoria. A lista aparece em **Configurações**, abaixo da whitelist, e a consulta de IP avisa quando o endereço é um deles. Se um MikroTik estiver fora do ar, os IPs que ele informou antes continuam protegidos. Para o IP Cloud, ligue-o no MikroTik (`/ip cloud set ddns-enabled=yes`); sem ele, valem só os endereços das interfaces.
 
 ### Onde estão os logs
 - **Nesta máquina:** o agente lê a configuração do nginx (`nginx -T`, a cada 10 min) e acompanha sozinho cada `access_log` em arquivo cujo `log_format` tenha `$remote_addr`, `$request` e `$status`, em qualquer ordem e com outros campos, inclusive formatos JSON. Cada log é lido pelo próprio `log_format`, campo a campo. Em **Configurações → Logs HTTP desta máquina** aparecem os logs encontrados, com o formato e a situação de cada um:
@@ -261,13 +268,19 @@ Para ativar, vá em **Configurações → Honeypot**: ligue, escolha a porta (10
 Depois do bloqueio, a regra `raw` do MikroTik descarta tudo o que vem desse IP, antes do NAT. O atacante perde o acesso a todos os seus serviços, não só ao honeypot.
 
 Proteções:
-- **Nunca bloqueados:** whitelist, redes privadas e Cloudflare aparecem como **protegido**. Para testar o honeypot de fora, ponha o seu IP na whitelist.
+- **Nunca bloqueados:** whitelist, redes privadas, Cloudflare e os IPs de saída da própria rede aparecem como **protegido**. Para testar o honeypot de outro lugar (celular, outro escritório), ponha esse IP na whitelist.
 - **Limites:**
   - até 64 conexões simultâneas;
   - 3 s e 4 KB de leitura por conexão;
   - no máximo 60 registros por IP por minuto, para uma rajada não lotar o banco.
 
-**Na tela:** a aba Ataques web ganha o quadro **Honeypot**, com o status (ouvindo ou com erro, por exemplo porta ocupada), os totais do período e cada conexão (IP, país, protocolo, site, o que mandou e o resultado: bloqueado, já bloqueado, teria bloqueado ou protegido). A consulta de IP também mostra se ele conectou no honeypot. Erros de abertura da porta aparecem nos alertas da visão geral.
+**Na tela:** a aba Ataques web ganha o quadro **Honeypot**, com o status (ouvindo ou com erro, por exemplo porta ocupada), os totais do período e cada conexão (IP, país, protocolo, site, o que mandou e o resultado: bloqueado, já bloqueado, teria bloqueado ou protegido). Um IP ainda bloqueado tem o botão **Liberar** na linha. A consulta de IP também mostra se ele conectou no honeypot. Erros de abertura da porta aparecem nos alertas da visão geral.
+
+**Bloqueou a si mesmo e não abre o painel?** No servidor, como root:
+```bash
+python3 /opt/f2b-mikrotik/f2b_mikrotik.py --release SEU.IP.PUBLICO
+```
+O comando encerra o bloqueio por ataque web, honeypot ou retenção. Com o serviço rodando, o IP sai dos MikroTiks em 1 a 2 s.
 
 ### Nginx atrás de proxy ou CDN (Cloudflare, balanceador)
 Nesse caso, o log grava o IP do **proxy**, e não o do visitante. Bloquear esse IP derrubaria o site para todo mundo. A aba Ataques web avisa quando vê IPs de proxy. Para o log gravar o IP real, use o módulo `real_ip` do nginx (no bloco `http`):
@@ -494,6 +507,7 @@ Erros de partida e a migração também aparecem em `journalctl -u f2b-mikrotik`
 | `--flush` | remove de todos os roteadores as entradas criadas pelo agente |
 | `--reset-password USUARIO` | recupera o acesso ao painel |
 | `--test-ai` | testa o claude da triagem por IA com uma amostra conhecida e grava no registro |
+| `--release IP` | libera um IP bloqueado por ataque web, honeypot ou retenção, sem precisar do painel |
 
 ## Remover tudo
 
