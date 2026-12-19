@@ -408,16 +408,17 @@ class RemoteLog(threading.Thread):
     """Acompanha o log de um servidor remoto por SSH (tail -F) e entrega cada linha a `on_line`.
     Reconecta sozinho; `on_state(erro_ou_None)` informa a saude da conexao."""
 
-    def __init__(self, ssh, source, on_line, on_state):
-        super().__init__(daemon=True, name="http-" + source["name"])
+    def __init__(self, ssh, source, on_line, on_state, remote=None):
+        super().__init__(daemon=True, name="%s-%s" % (source.get("kind", "http"), source["name"]))
         self.ssh, self.source = ssh, source
+        self.remote = remote or ["tail", "-n", "0", "-F", source["path"]]
         self.on_line, self.on_state = on_line, on_state
         self.stopped = threading.Event()
         self.proc = None
 
     def command(self):
         return self.ssh.base_command(self.source, ["-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3"]) \
-            + ["tail", "-n", "0", "-F", self.source["path"]]
+            + list(self.remote)
 
     def stop(self):
         self.stopped.set()

@@ -82,7 +82,7 @@ SETTINGS = {
     "honeypot_block_time": ("duration", "7d", None, None, "bloqueio de quem conecta no honeypot (ex.: 7d)"),
 }
 HEALTH_WINDOW = 86400  # falhas recentes guardadas por roteador/fonte (para o alerta de instabilidade)
-SOURCE_KINDS = ("ssh", "http")  # ssh = fail2ban remoto; http = log do nginx remoto (f2b_http.py)
+SOURCE_KINDS = ("ssh", "http", "honeypot")  # fail2ban remoto; log do nginx (f2b_http.py); sensor (f2b_sensor.py)
 LOG_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,250}$")
 SOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,30}$")  # vai no nome da jail: "sshd@web01"
 SSH_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
@@ -284,6 +284,18 @@ class ConfigStore:
                 self.db.execute("ALTER TABLE sources ADD COLUMN path TEXT NOT NULL DEFAULT ''")
             except sqlite3.OperationalError:
                 pass  # o outro processo ja incluiu a coluna
+        # 2.13: honeypot remoto (sensor): porta que o sensor ouve e de qual sensor veio cada conexao
+        if "listen_port" not in [r[1] for r in self.db.execute("PRAGMA table_info(sources)")]:
+            try:
+                self.db.execute("ALTER TABLE sources ADD COLUMN listen_port INTEGER NOT NULL DEFAULT 8888")
+            except sqlite3.OperationalError:
+                pass
+        if "sensor" not in [r[1] for r in self.db.execute("PRAGMA table_info(honeypot_hits)")]:
+            try:
+                self.db.execute("ALTER TABLE honeypot_hits ADD COLUMN sensor TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError:
+                pass
+        self.db.execute("CREATE INDEX IF NOT EXISTS honeypot_hits_sensor ON honeypot_hits (sensor, ts)")
 
     # -- infraestrutura -------------------------------------------------------------
     def query(self, sql, args=()):
@@ -580,43 +592,48 @@ class ConfigStore:
         host = field("host")
         if not host or host.startswith("-") or not HOST_RE.match(host):
             raise StoreError("host invalido")
-        username = field("username", "f2blog" if kind == "http" else "root")
+        username = field("username", {"http": "f2blog", "honeypot": "f2bhp"}.get(kind, "root"))
         if not SSH_USER_RE.match(username):
             raise StoreError("usuario SSH invalido")
-        path = field("path", "/var/log/nginx/access.log") if kind == "http" else ""
-        if kind == "http" and not LOG_PATH_RE.match(path):
-            raise StoreError("arquivo de log invalido (ex.: /var/log/nginx/access.log)")
+        default_path = {"http": "/var/log/nginx/access.log", "honeypot": "/var/log/f2b-honeypot/hits.jsonl"}
+        path = field("path", default_path.get(kind, "")) if kind in default_path else ""
+        if kind in default_path and (not LOG_PATH_RE.match(path) or ".." in path.split("/")):
+            raise StoreError("arquivo de log invalido (ex.: %s)" % default_path[kind])
         try:
             port = int(field("port", "22") or 22)
             interval = int(field("interval", "300") or 300)
+            listen_port = int(field("listen_port", "8888") or 8888) if kind == "honeypot" else 8888
         except ValueError:
             raise StoreError("porta ou intervalo invalido")
+        if not 1024 <= listen_port <= 65535:
+            raise StoreError("porta do honeypot fora do intervalo (1024-65535)")
         if not 1 <= port <= 65535 or not 60 <= interval <= 3600:
             raise StoreError("porta (1-65535) ou intervalo (60-3600 s) fora do intervalo")
-        jails = "" if kind == "http" else ",".join(sorted({j for j in re.split(r"[,\s]+", field("jails")) if j}))
+        jails = "" if kind != "ssh" else ",".join(sorted({j for j in re.split(r"[,\s]+", field("jails")) if j}))
         if jails and not re.match(r"^[A-Za-z0-9_.,-]+$", jails):
             raise StoreError("jails invalidas")
         enabled = data.get("enabled", current["enabled"] if current else True)
         return dict(id=current["id"] if current else secrets.token_hex(4), name=name, kind=kind, host=host, port=port,
-                    username=username, jails=jails, interval=interval, enabled=bool(enabled), path=path)
+                    username=username, jails=jails, interval=interval, enabled=bool(enabled), path=path,
+                    listen_port=listen_port)
 
     def save_source(self, source, actor, ip="", created=False):
-        fields = ("name", "kind", "host", "port", "username", "jails", "interval", "enabled", "path")
+        fields = ("name", "kind", "host", "port", "username", "jails", "interval", "enabled", "path", "listen_port")
         before = None if created else self.get_source(source["id"])
         with self._tx() as db:
             if created:
                 db.execute("INSERT INTO sources (id, name, kind, host, port, username, jails, interval, enabled, path, "
-                           "created_at, created_by, updated_at, updated_by) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           "listen_port, created_at, created_by, updated_at, updated_by) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (source["id"], source["name"], source["kind"], source["host"], source["port"],
                             source["username"], source["jails"], source["interval"], int(source["enabled"]),
-                            source["path"], now(), actor, now(), actor))
+                            source["path"], source["listen_port"], now(), actor, now(), actor))
             else:
                 db.execute("UPDATE sources SET name=?, kind=?, host=?, port=?, username=?, jails=?, interval=?, "
-                           "enabled=?, path=?, updated_at=?, updated_by=? WHERE id=?",
+                           "enabled=?, path=?, listen_port=?, updated_at=?, updated_by=? WHERE id=?",
                            (source["name"], source["kind"], source["host"], source["port"], source["username"],
-                            source["jails"], source["interval"], int(source["enabled"]), source["path"], now(), actor,
-                            source["id"]))
+                            source["jails"], source["interval"], int(source["enabled"]), source["path"],
+                            source["listen_port"], now(), actor, source["id"]))
         if created:
             self.audit(actor, "fonte.criada", source["name"], {k: source[k] for k in fields if k != "name"}, ip)
         else:
@@ -630,7 +647,7 @@ class ConfigStore:
             db.execute("DELETE FROM sources WHERE id = ?", (sid,))
             db.execute("DELETE FROM source_snapshots WHERE source_id = ?", (sid,))
             db.execute("DELETE FROM source_ignores WHERE source_id = ?", (sid,))
-            db.execute("DELETE FROM health WHERE key IN (?, ?)", ("fonte:" + sid, "http:" + sid))
+            db.execute("DELETE FROM health WHERE key IN (?, ?, ?)", ("fonte:" + sid, "http:" + sid, "sensor:" + sid))
         self.audit(actor, "fonte.removida", source["name"], {"host": source["host"]}, ip)
         return source
 
@@ -979,10 +996,18 @@ class ConfigStore:
     def honeypot_hit_add(self, h):
         with self.lock:
             self.db.execute("INSERT INTO honeypot_hits (ts, ip, port, src_port, protocol, method, path, host, ua, detail, "
-                            "bytes, outcome, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            "bytes, outcome, reason, sensor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (h.get("ts") or now(), h["ip"], h["port"], h.get("src_port"), h.get("protocol", ""),
                              h.get("method", ""), h.get("path", "")[:300], h.get("host", "")[:255], h.get("ua", "")[:200],
-                             h.get("detail", "")[:300], h.get("bytes", 0), h["outcome"], h.get("reason", "")))
+                             h.get("detail", "")[:300], h.get("bytes", 0), h["outcome"], h.get("reason", ""),
+                             h.get("sensor", "")))
+
+    def sensor_seen(self, sensor, limit=3000):
+        """Chaves (ts, ip, src_port, port) das ultimas conexoes gravadas de um sensor, da mais antiga
+        para a mais nova: ao reconectar, o agente rele as ultimas linhas do arquivo e pula as ja lidas."""
+        rows = self.query("SELECT ts, ip, src_port, port FROM honeypot_hits WHERE sensor = ? ORDER BY id DESC LIMIT ?",
+                          (sensor, limit))
+        return [(r["ts"], r["ip"], r["src_port"], r["port"]) for r in reversed(rows)]
 
     def honeypot_hits(self, since, limit=200, ip=None):
         sql, args = "SELECT * FROM honeypot_hits WHERE ts >= ?", [since]

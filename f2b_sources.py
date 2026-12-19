@@ -123,6 +123,17 @@ class SshSources:
             "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + self.known_hosts,
             "-o", "GlobalKnownHostsFile=" + os.devnull, "-o", "LogLevel=ERROR"] + list(extra) + ["--", source["host"]]
 
+    def password_command(self, source):
+        """ssh ... -- host para entrar UMA vez com senha (instalacao do sensor): a senha vem do
+        SSH_ASKPASS; a chave do servidor e gravada no known_hosts do agente, como nas leituras."""
+        return self.ssh + [
+            "-F", os.devnull, "-p", str(int(source["port"])), "-l", source["username"],
+            "-o", "BatchMode=no", "-o", "PubkeyAuthentication=no", "-o", "IdentitiesOnly=yes",
+            "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1",
+            "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "UserKnownHostsFile=" + self.known_hosts, "-o", "GlobalKnownHostsFile=" + os.devnull,
+            "-o", "LogLevel=ERROR", "-T", "--", source["host"]]
+
     def command(self, source):
         return self.base_command(source) + remote_command(source["username"])
 

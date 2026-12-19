@@ -1059,19 +1059,26 @@ function renderHoneypot(hp) {
     : `· porta <span class="mono">${esc(hp.bind)}:${hp.port}</span>, ${hp.mode === "bloquear" ? `bloqueia por ${esc(hp.block_time)}` : "só registra"} · `
       + (h && h.fails ? `<span class="st st-bad">falhando</span> ${esc(h.last_error)}` : (h ? '<span class="st st-ok">ouvindo</span>' : "iniciando…"))
       + ` · ${hp.totals.n} conexão(ões) de ${hp.totals.ips} IP(s), ${hp.totals.blocked} bloqueado(s) no período`;
+  const sensors = (hp.sensors || []).filter((x) => x.enabled);
+  if (sensors.length) {
+    $("#hp-status").innerHTML += ` · sensores: ${sensors.map((x) => `<span class="mono">${esc(x.name)}</span> `
+      + (x.health && x.health.fails ? `<span class="st st-bad" title="${esc(x.health.last_error)}">falhando</span>`
+        : x.health ? '<span class="st st-ok">conectado</span>' : "conectando…")).join(", ")}`;
+  }
   const shown = new Set(); // um botao por IP (na linha mais recente)
   $("#hp-hits").innerHTML = hp.hits.length
-    ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>protocolo</th><th>site (Host / SNI)</th><th>o que mandou</th><th>resultado</th><th></th></tr></thead><tbody>"
+    ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>onde</th><th>protocolo</th><th>site (Host / SNI)</th><th>o que mandou</th><th>resultado</th><th></th></tr></thead><tbody>"
       + hp.hits.map((x) => {
         const [cls, label] = HP_OUTCOME[x.outcome] || ["", x.outcome];
         const what = x.protocol === "http" ? `${x.method} ${x.path}` : x.detail;
         return `<tr><td class="nowrap small">${fmtTs(x.ts)}</td><td>${ipCell(x.ip, null)}</td><td class="nowrap">${countryLabel(x.country)}</td>
+          <td class="mono small nowrap" title="porta ${x.port}">${x.sensor ? esc(x.sensor) : "este servidor"}</td>
           <td><span class="pill">${esc(x.protocol)}</span></td><td class="mono small">${x.host ? esc(x.host) : '<span class="muted">—</span>'}</td>
           <td class="mono small req" title="${esc(what)}${x.ua ? ` · ${esc(x.ua)}` : ""}">${esc(what.slice(0, 90))}${x.ua ? `<div class="muted">${esc(x.ua.slice(0, 60))}</div>` : ""}</td>
           <td class="nowrap"><span class="st ${cls}">${esc(label)}</span>${x.reason ? ` <span class="muted small">${esc(x.reason)}</span>` : ""}</td>
           <td>${x.active && can("operador") && !shown.has(x.ip) && shown.add(x.ip) ? `<button type="button" class="btn small" data-act="http-release" data-ip="${esc(x.ip)}">Liberar</button>` : ""}</td></tr>`;
       }).join("") + "</tbody>"
-    : `<tbody><tr><td class="empty">${hp.enabled ? "nenhuma conexão no período" : "honeypot desligado"}</td></tr></tbody>`;
+    : `<tbody><tr><td class="empty">${hp.enabled || sensors.length ? "nenhuma conexão no período" : "honeypot desligado"}</td></tr></tbody>`;
 }
 
 // triagem por IA: sugestoes que o operador bloqueia ou descarta
@@ -1181,7 +1188,7 @@ async function loadSources() {
 function sourceStatus(src) {
   const h = src.health;
   if (!src.enabled) return '<span class="pill warn">desativada</span>';
-  if (src.kind === "http") {
+  if (src.kind === "http" || src.kind === "honeypot") {
     if (h && h.fails) return `<span class="pill bad">falhando</span><div class="muted small">${esc(h.last_error)}</div>`;
     return h ? `<span class="pill ok">conectado</span><div class="muted small">desde ${fmtTs(h.last_ok)}</div>` : '<span class="pill">conectando…</span>';
   }
@@ -1200,18 +1207,21 @@ function renderSources() {
   $("#source-authkeys").textContent = d.authorized_keys || `não foi possível gerar a chave do agente: ${d.key_error || "?"}`;
   $("#source-authkeys-root").textContent = d.authorized_keys_root || "—";
   $("#source-authkeys-http").textContent = d.authorized_keys_http || "—";
+  $("#source-authkeys-sensor").textContent = d.authorized_keys_sensor || "—";
   $("#source-stale").textContent = d.source_stale || "tempo indeterminado";
   $("#sources-table").innerHTML = `<thead><tr><th>nome</th><th>servidor</th><th>jails / log</th><th>situação</th><th class="num">IPs</th><th>chave do servidor</th><th>última alteração</th><th></th></tr></thead><tbody>`
     + (d.sources.length ? d.sources.map((src) => `<tr>
         <td><strong>${esc(src.name)}</strong></td>
-        <td class="mono small">${esc(src.username)}@${esc(src.host)}${src.port !== 22 ? `:${src.port}` : ""}<div class="muted">${src.kind === "http" ? "tempo real" : `a cada ${src.interval} s`}</div></td>
+        <td class="mono small">${esc(src.username)}@${esc(src.host)}${src.port !== 22 ? `:${src.port}` : ""}<div class="muted">${src.kind === "ssh" ? `a cada ${src.interval} s` : "tempo real"}</div></td>
         <td class="small">${src.kind === "http" ? `<span class="pill info">log do nginx</span><div class="mono muted">${esc(src.path)}</div>`
+          : src.kind === "honeypot" ? `<span class="pill info">honeypot remoto</span> porta <span class="mono">${src.listen_port}</span><div class="mono muted">${esc(src.path)}</div>`
           : (src.jails ? esc(src.jails) : '<span class="muted">todas</span>')}</td>
-        <td>${sourceStatus(src)}</td>
-        <td class="num" title="${esc(Object.entries(src.jail_counts).map(([j, n]) => `${j}: ${n}`).join(", "))}">${src.kind === "ssh" && src.fetched_at ? src.ip_count : "—"}</td>
+        <td>${sourceStatus(src)}${src.kind === "honeypot" ? `<div class="muted small">${src.hits_24h ? `${src.hits_24h} conexão(ões) em 24 h, última ${fmtTs(src.last_hit)}` : "nenhuma conexão em 24 h"}</div>` : ""}</td>
+        <td class="num" title="${src.kind === "honeypot" ? "IPs distintos em 24 h" : esc(Object.entries(src.jail_counts).map(([j, n]) => `${j}: ${n}`).join(", "))}">${src.kind === "ssh" && src.fetched_at ? src.ip_count : src.kind === "honeypot" ? src.ip_count : "—"}</td>
         <td class="mono small">${src.host_keys.length ? src.host_keys.map(([fp, type]) => `<div title="${esc(type)}">${esc(fp.slice(0, 22))}…</div>`).join("") : '<span class="muted">ainda não conectou</span>'}</td>
         <td class="small muted nowrap">${esc(src.updated_by || "")} ${fmtTs(src.updated_at)}</td>
         <td><div class="actions">
+          ${src.kind === "honeypot" ? `<button class="btn small" data-src-act="install" data-id="${esc(src.id)}" title="instala ou atualiza o sensor com usuário e senha de uso único">Instalar</button>` : ""}
           <button class="btn small" data-src-act="test" data-id="${esc(src.id)}">Testar</button>
           <button class="btn small" data-src-act="edit" data-id="${esc(src.id)}">Editar</button>
           ${src.host_keys.length ? `<button class="btn small" data-src-act="forget" data-id="${esc(src.id)}" title="use se o servidor foi reinstalado e a chave dele mudou">Esquecer chave</button>` : ""}
@@ -1224,6 +1234,11 @@ function renderSources() {
 function sourceTestText(t) {
   const keys = t.host_keys && t.host_keys.length ? ` Chave do servidor: ${t.host_keys.map(([fp]) => fp).join(", ")}.` : "";
   if (!t.ok) return [false, `Falhou: ${t.error}.${keys}`];
+  if (t.kind === "honeypot") {
+    return [true, `Conexão OK: ${t.lines} linha(s) no arquivo do sensor, ${t.parsed} válida(s)`
+      + `${t.last_ts ? `, a mais recente de ${fmtTs(t.last_ts)}` : " (nenhuma conexão registrada ainda)"}.`
+      + `${t.warning ? ` Aviso: ${t.warning}.` : ""}${keys}`];
+  }
   if (t.kind === "http") {
     const fmt = t.lines ? ` ${t.parsed} de ${t.lines} no formato esperado (combined)${t.parsed < t.lines ? ": confira o log_format do nginx" : ""}.` : "";
     return [true, `Conexão OK: ${t.lines} linha(s) do log em 5 s${t.lines ? "" : " (sem tráfego nesse tempo?)"}.${fmt}`
@@ -1240,6 +1255,7 @@ $("#sources-table").addEventListener("click", async (ev) => {
   if (!src) return;
   const act = btn.dataset.srcAct;
   if (act === "edit") return openSourceDialog(src);
+  if (act === "install") return openSensorDialog(src);
   btn.disabled = true;
   try {
     if (act === "test") {
@@ -1266,9 +1282,13 @@ $("#sources-table").addEventListener("click", async (ev) => {
 
 function syncSourceKind() {
   const kind = S("kind").value;
-  $$("#source-form [data-kind]").forEach((el) => { el.hidden = el.dataset.kind !== kind; });
-  if (!editingSource && ["f2b", "f2blog"].includes(S("username").value)) S("username").value = kind === "http" ? "f2blog" : "f2b";
+  $$("#source-form [data-kind]").forEach((el) => { el.hidden = !el.dataset.kind.split(" ").includes(kind); });
+  if (!editingSource && Object.values(SRC_USER).includes(S("username").value)) S("username").value = SRC_USER[kind];
+  if (!editingSource && Object.values(SRC_PATH).includes(S("path").value)) S("path").value = SRC_PATH[kind] || "";
+  S("path").placeholder = SRC_PATH[kind] || "";
 }
+const SRC_USER = { ssh: "f2b", http: "f2blog", honeypot: "f2bhp" };
+const SRC_PATH = { http: "/var/log/nginx/access.log", honeypot: "/var/log/f2b-honeypot/hits.jsonl" };
 S("kind").addEventListener("change", syncSourceKind);
 
 function openSourceDialog(src) {
@@ -1277,7 +1297,7 @@ function openSourceDialog(src) {
   $("#source-dialog-title").textContent = src ? `Editar ${src.name}` : "Cadastrar fonte";
   $("#source-test-result").innerHTML = "";
   if (src) {
-    ["kind", "name", "host", "username", "port", "jails", "interval", "path"].forEach((k) => { S(k).value = src[k] || ""; });
+    ["kind", "name", "host", "username", "port", "jails", "interval", "path", "listen_port"].forEach((k) => { S(k).value = src[k] || ""; });
     S("enabled").checked = src.enabled;
   } else {
     S("username").value = "f2b";
@@ -1291,12 +1311,51 @@ function openSourceDialog(src) {
 function sourceFormData() {
   return {
     id: editingSource ? editingSource.id : undefined,
-    kind: S("kind").value, path: S("path").value.trim() || "/var/log/nginx/access.log",
+    kind: S("kind").value, path: S("path").value.trim() || SRC_PATH[S("kind").value] || "",
+    listen_port: S("listen_port").value ? Number(S("listen_port").value) : 8888,
     name: S("name").value.trim(), host: S("host").value.trim(), username: S("username").value.trim(),
     port: S("port").value ? Number(S("port").value) : 22, jails: S("jails").value.trim(),
     interval: S("interval").value ? Number(S("interval").value) : 300, enabled: S("enabled").checked,
   };
 }
+
+// honeypot remoto: instalacao com usuario e senha de uso unico (a senha so vai neste pedido)
+const sensorDlg = $("#sensor-dialog");
+const sensorForm = $("#sensor-form");
+let sensorSource = null;
+function openSensorDialog(src) {
+  sensorSource = src;
+  sensorForm.reset();
+  $("#sensor-host").textContent = src.host;
+  $("#sensor-port").textContent = src.listen_port;
+  sensorForm.elements.admin_port.value = src.port !== 22 ? src.port : "";
+  $("#sensor-result").innerHTML = "";
+  $("#sensor-install").disabled = false;
+  sensorDlg.showModal();
+}
+$("#sensor-cancel").addEventListener("click", () => { sensorForm.elements.password.value = ""; sensorDlg.close(); });
+sensorForm.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const btn = $("#sensor-install");
+  const f = sensorForm.elements;
+  const body = { admin_user: f.admin_user.value.trim(), admin_port: f.admin_port.value ? Number(f.admin_port.value) : undefined,
+    password: f.password.value };
+  f.password.value = "";
+  btn.disabled = true;
+  $("#sensor-result").innerHTML = '<p class="muted">Instalando por SSH (pode levar até um minuto)…</p>';
+  try {
+    const r = await api(`/api/sources/${sensorSource.id}/install`, { method: "POST", body });
+    const keys = r.host_keys && r.host_keys.length ? ` Chave do servidor gravada: ${r.host_keys.map(([fp]) => fp).join(", ")}.` : "";
+    $("#sensor-result").innerHTML = r.ok
+      ? `<div class="alert ok">Sensor instalado e rodando${r.ufw ? " (porta liberada no ufw)" : ""}. A senha foi descartada; o agente passa a ler o sensor pela chave em alguns segundos.${esc(keys)}</div>`
+      : `<div class="alert">Falhou: ${esc(r.error)}</div>`;
+    if (r.ok) { btn.textContent = "Instalado"; loadSources(); } else btn.disabled = false;
+  } catch (e) {
+    $("#sensor-result").innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+    btn.disabled = false;
+  }
+});
+sensorDlg.addEventListener("close", () => { sensorForm.elements.password.value = ""; $("#sensor-install").textContent = "Instalar"; });
 
 $("#source-add").addEventListener("click", () => openSourceDialog(null));
 $("#source-cancel").addEventListener("click", () => srcDlg.close());
@@ -1315,12 +1374,15 @@ srcForm.addEventListener("submit", async (ev) => {
   const save = $("#source-save");
   save.disabled = true;
   try {
-    if (editingSource) await api(`/api/sources/${editingSource.id}`, { method: "PUT", body: sourceFormData() });
-    else await api("/api/sources", { method: "POST", body: sourceFormData() });
+    const body = sourceFormData();
+    const saved = editingSource ? await api(`/api/sources/${editingSource.id}`, { method: "PUT", body })
+      : await api("/api/sources", { method: "POST", body });
+    const isNew = !editingSource;
     srcDlg.close();
     toast("Fonte salva. O agente lê o servidor em alguns segundos.");
     loadSources();
     refreshSoon();
+    if (saved.kind === "honeypot" && (isNew || saved.listen_port !== editingSource.listen_port || saved.path !== editingSource.path)) openSensorDialog(saved);
   } catch (e) {
     $("#source-test-result").innerHTML = `<div class="alert">${esc(e.message)}</div>`;
   } finally {

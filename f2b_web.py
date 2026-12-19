@@ -46,6 +46,7 @@ import f2b_geo  # noqa: E402
 import f2b_google  # noqa: E402
 import f2b_http  # noqa: E402
 import f2b_mikrotik as core  # noqa: E402
+import f2b_sensor  # noqa: E402
 import f2b_sources  # noqa: E402
 import f2b_store  # noqa: E402
 
@@ -185,6 +186,7 @@ class Panel:
         self.store = self.agent.store
         self.agent_log = cfg["agent"].get("logfile").strip()
         self.write_lock = threading.Lock()
+        self.install_lock = threading.Lock()  # uma instalacao de sensor por vez
         self.pool = ThreadPoolExecutor(max_workers=8)
         self.events = self.agent.open_events()  # o agente grava; o painel so consulta
         web = cfg["web"]
@@ -549,6 +551,7 @@ class Panel:
         routers = {r["id"]: r for r in self.agent.routers}
         sources = {"fonte:" + s["id"]: s for s in self.agent.sources if s["kind"] == "ssh"}
         http_sources = {"http:" + s["id"]: s for s in self.agent.sources if s["kind"] == "http"}
+        sensors = {"sensor:" + s["id"]: s for s in self.agent.sources if s["kind"] == "honeypot"}
         alerts = []
         for h in self.store.health():
             if h["kind"] == "roteador" and not routers.get(h["key"], {}).get("enabled"):
@@ -557,6 +560,8 @@ class Panel:
                 continue
             if h["kind"] == "http" and not (http_sources.get(h["key"], {}).get("enabled")
                                             or (h["key"] == "httplog:local" and self.agent.local_http_logs())):
+                continue
+            if h["kind"] == "sensor" and not sensors.get(h["key"], {}).get("enabled"):
                 continue
             if h["kind"] == "ia" and not self.agent.settings.get("ai_enabled"):
                 continue
@@ -808,7 +813,18 @@ class Panel:
         health = {h["key"]: h for h in self.store.health()}
         stale = f2b_store.parse_duration(self.agent.settings["source_stale"])
         out = []
+        day = int(time.time()) - 86400
+        sensor_hits = {r["sensor"]: r for r in self.store.query(
+            "SELECT sensor, COUNT(*) AS n, COUNT(DISTINCT ip) AS ips, MAX(ts) AS last FROM honeypot_hits "
+            "WHERE sensor != '' AND ts >= ? GROUP BY sensor", (day,))}
         for src in self.store.sources():
+            if src["kind"] == "honeypot":
+                hits = sensor_hits.get(src["name"], {})
+                out.append(dict(src, fetched_at=None, stale=False, jail_counts={}, ip_count=hits.get("ips", 0),
+                                hits_24h=hits.get("n", 0), last_hit=hits.get("last"),
+                                health=health.get("sensor:" + src["id"]),
+                                host_keys=self.agent.ssh.host_fingerprints(src["host"], src["port"])))
+                continue
             if src["kind"] == "http":
                 out.append(dict(src, fetched_at=None, stale=False, jail_counts={}, ip_count=0,
                                 health=health.get("http:" + src["id"]),
@@ -826,6 +842,7 @@ class Panel:
                 "authorized_keys": f2b_sources.authorized_keys_line(public_key) if public_key else None,
                 "authorized_keys_root": f2b_sources.authorized_keys_line(public_key, "root") if public_key else None,
                 "authorized_keys_http": f2b_http.authorized_keys_line(public_key) if public_key else None,
+                "authorized_keys_sensor": f2b_sensor.authorized_keys_line(public_key) if public_key else None,
                 "http_logs": self.agent.local_http_logs(),
                 "source_stale": self.agent.settings["source_stale"]}
 
@@ -863,6 +880,11 @@ class Panel:
         current = self.store.get_source(data["id"]) if data.get("id") else None
         src = self.store.validate_source(dict(data, name=data.get("name") or (current or {}).get("name") or "teste"),
                                          current) if (current is None or len(data) > 1) else current
+        if src["kind"] == "honeypot":
+            out = f2b_sensor.sample(self.agent.ssh, src)
+            out["kind"] = "honeypot"
+            out["host_keys"] = self.agent.ssh.host_fingerprints(src["host"], src["port"])
+            return out
         if src["kind"] == "http":
             out = f2b_http.sample(self.agent.ssh, src)
             out["kind"] = "http"
@@ -977,10 +999,13 @@ class Panel:
         totals = self.store.query("SELECT COUNT(*) AS n, COUNT(DISTINCT ip) AS ips, "
                                   "COUNT(DISTINCT CASE WHEN outcome = 'bloqueado' THEN ip END) AS blocked "
                                   "FROM honeypot_hits WHERE ts >= ?", (since,))[0]
-        health = next((h for h in self.store.health() if h["key"] == "honeypot"), None)
+        all_health = {h["key"]: h for h in self.store.health()}
+        sensors = [{"id": x["id"], "name": x["name"], "host": x["host"], "port": x["listen_port"],
+                    "enabled": x["enabled"], "health": all_health.get("sensor:" + x["id"])}
+                   for x in self.agent.sources if x["kind"] == "honeypot"]
         return {"enabled": bool(s["honeypot_enabled"]), "port": s["honeypot_port"], "mode": s["honeypot_mode"],
-                "block_time": s["honeypot_block_time"], "bind": self.agent.honeypot_bind, "health": health,
-                "totals": totals, "hits": hits}
+                "block_time": s["honeypot_block_time"], "bind": self.agent.honeypot_bind,
+                "health": all_health.get("honeypot"), "sensors": sensors, "totals": totals, "hits": hits}
 
     # -- regras combinadas ---------------------------------------------------------------
     def combos(self):
@@ -1126,6 +1151,41 @@ class Panel:
             raise ApiError(404, "%s nao esta bloqueado por ataque web" % target)
         self.refresh(force=True)
         return {"ip": str(target)}
+
+    def install_sensor(self, sid, data, who, ip):
+        """Instala (ou atualiza) o honeypot remoto entrando UMA vez com usuario e senha. A senha so
+        passa pela memoria deste pedido: nao vai para o banco, o log nem a auditoria."""
+        src = self.store.get_source(sid)
+        if src["kind"] != "honeypot":
+            raise ApiError(400, "so fontes do tipo honeypot remoto sao instaladas pelo painel")
+        admin_user = str(data.get("admin_user") or "root").strip()
+        try:
+            admin_port = int(data.get("admin_port") or src["port"])
+        except (TypeError, ValueError):
+            raise ApiError(400, "porta SSH invalida")
+        if not 1 <= admin_port <= 65535:
+            raise ApiError(400, "porta SSH invalida")
+        password = str(data.get("password") or "")
+        here = os.path.dirname(os.path.abspath(__file__))
+        try:
+            with open(os.path.join(here, "f2b_honeypot.py"), encoding="utf-8") as fh:
+                code = fh.read()
+        except OSError as e:
+            raise ApiError(500, "nao foi possivel ler o f2b_honeypot.py: %s" % e)
+        if not self.install_lock.acquire(blocking=False):
+            raise ApiError(409, "ja ha uma instalacao em andamento")
+        try:
+            res = f2b_sensor.install(self.agent.ssh, src, admin_user, password, code, admin_port)
+        finally:
+            self.install_lock.release()
+            password = None  # noqa: F841 - nao guarda a senha
+        self.store.audit(who, "fonte.sensor_instalado" if res["ok"] else "fonte.sensor_falhou", src["name"],
+                         {"host": src["host"], "usuario": admin_user, "porta_honeypot": src["listen_port"],
+                          **({} if res["ok"] else {"erro": res["error"][:200]})}, ip)
+        res["host_keys"] = self.agent.ssh.host_fingerprints(src["host"], src["port"])
+        if res["ok"]:
+            self.refresh(force=True)
+        return res
 
     def forget_source_host(self, sid, who, ip):
         src = self.store.get_source(sid)
@@ -1594,6 +1654,9 @@ class Handler(BaseHTTPRequestHandler):
         self._body()
         return self._json(200, _err(self.panel.delete_source, sid, user["username"], self.ip))
 
+    def h_source_install(self, user, _q, sid):
+        return self._json(200, _err(self.panel.install_sensor, sid, self._body(), user["username"], self.ip))
+
     def h_source_forget(self, user, _q, sid):
         self._body()
         return self._json(200, _err(self.panel.forget_source_host, sid, user["username"], self.ip))
@@ -1744,6 +1807,7 @@ ROUTES = [
     ("PUT", r"/api/sources/([0-9a-f]+)", "admin", Handler.h_source_put),
     ("DELETE", r"/api/sources/([0-9a-f]+)", "admin", Handler.h_source_del),
     ("POST", r"/api/sources/([0-9a-f]+)/forget-host", "admin", Handler.h_source_forget),
+    ("POST", r"/api/sources/([0-9a-f]+)/install", "admin", Handler.h_source_install),
     ("POST", r"/api/unban", "operador", Handler.h_unban),
     ("POST", r"/api/release", "operador", Handler.h_release),
     ("POST", r"/api/blacklist", "operador", Handler.h_bl_add),

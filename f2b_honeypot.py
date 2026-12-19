@@ -7,10 +7,20 @@ banner SSH ou os primeiros bytes) e entregue ao agente, que bloqueia o IP nos Mi
 
 O honeypot so ouve: le no maximo HONEYPOT_READ bytes por ate HONEYPOT_TIMEOUT segundos, responde
 um 404 generico a HTTP e fecha. Conexoes simultaneas sao limitadas para nao virar alvo de esgotamento.
+
+Modo sensor (outro servidor, ex.: um VPS em outra regiao): o mesmo honeypot roda sozinho, sem banco
+e sem falar com os MikroTiks, e so grava cada conexao como uma linha JSON. O agente central le esse
+arquivo por SSH (fonte "honeypot remoto") e decide ali o que bloquear:
+
+    python3 f2b_honeypot.py --sensor --port 8888 --log /var/log/f2b-honeypot/hits.jsonl
 """
 
+import argparse
+import json
+import os
 import re
 import socket
+import sys
 import threading
 import time
 
@@ -181,3 +191,75 @@ class Honeypot(threading.Thread):
             self.on_hit(info)
         except Exception:  # noqa: BLE001 - um erro no registro nao derruba o honeypot
             pass
+
+
+# -- modo sensor ----------------------------------------------------------------------
+SENSOR_FIELDS = ("ip", "src_port", "port", "protocol", "method", "path", "host", "ua", "detail", "bytes")
+SENSOR_RATE = 60  # linhas por IP por minuto (o resto do minuto e descartado: protege o disco)
+SENSOR_MAX_BYTES = 20 * 1024 * 1024  # acima disto o arquivo vira .1 (o tail -F do agente acompanha)
+
+
+class SensorLog:
+    """Grava cada conexao como uma linha JSON (uma por linha, sem quebra no meio)."""
+
+    def __init__(self, path, max_bytes=SENSOR_MAX_BYTES):
+        self.path, self.max_bytes = path, max_bytes
+        self.lock = threading.Lock()
+        self.rate = {}
+
+    def write(self, info):
+        now = int(time.time())
+        minute, count = self.rate.get(info["ip"], (0, 0))
+        count = count + 1 if minute == now // 60 else 1
+        self.rate[info["ip"]] = (now // 60, count)
+        if len(self.rate) > 10000:
+            self.rate = {k: v for k, v in self.rate.items() if v[0] == now // 60}
+        if count > SENSOR_RATE:
+            return False
+        line = json.dumps(dict({k: info.get(k) for k in SENSOR_FIELDS}, ts=now), ensure_ascii=True,
+                          separators=(",", ":"), sort_keys=True)
+        with self.lock:
+            try:
+                if os.path.getsize(self.path) > self.max_bytes:
+                    os.replace(self.path, self.path + ".1")
+            except OSError:
+                pass
+            with open(self.path, "a", encoding="ascii") as fh:
+                fh.write(line + "\n")
+        return True
+
+
+def sensor_main(argv=None):
+    ap = argparse.ArgumentParser(description="f2b-mikrotik: honeypot em modo sensor (grava as conexoes em JSON)")
+    ap.add_argument("--sensor", action="store_true", help="roda o honeypot sozinho, gravando em --log")
+    ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8888)
+    ap.add_argument("--log", default="/var/log/f2b-honeypot/hits.jsonl")
+    args = ap.parse_args(argv)
+    if not args.sensor:
+        ap.error("use --sensor (no servidor central o honeypot roda dentro do agente)")
+    if not 1 <= args.port <= 65535:
+        ap.error("porta invalida")
+    out = SensorLog(args.log)
+
+    def on_hit(info):
+        if out.write(info):
+            print("%s %s:%s %s %s" % (info["ip"], info["port"], info["protocol"], info.get("method") or "",
+                                      (info.get("path") or info.get("detail") or "")[:100]), flush=True)
+
+    def on_state(error):
+        print(("ERRO: %s" % error) if error else "ouvindo em %s:%d, gravando em %s" % (args.bind, args.port, args.log),
+              file=sys.stderr, flush=True)
+
+    hp = Honeypot(args.bind, args.port, on_hit, on_state)
+    hp.start()
+    try:
+        while hp.is_alive():
+            hp.join(1)
+    except KeyboardInterrupt:
+        hp.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(sensor_main())

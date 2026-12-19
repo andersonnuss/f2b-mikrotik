@@ -156,7 +156,8 @@ Na primeira vez, já vêm cadastradas, **em observação**, cinco sugestões. Em
 **IPs de saída da própria rede:** a cada 10 minutos (e quando um MikroTik é incluído ou alterado), o agente descobre sozinho os IPs públicos da rede:
 - os endereços públicos das interfaces de cada MikroTik (`/ip address` e `/ipv6 address`, só os ativos);
 - o IP do **IP Cloud** de cada MikroTik (o IP público real, mesmo atrás de outro modem);
-- os endereços públicos deste servidor (`ip addr`).
+- os endereços públicos deste servidor (`ip addr`);
+- os IPs dos servidores cadastrados como fonte (fail2ban, nginx ou honeypot remoto), resolvidos pelo DNS.
 
 Uma conexão vinda deles nunca é bloqueada pelo honeypot, pelas regras de ataque web nem pelas regras combinadas. É o caso de um teste feito de dentro da rede que sai pelo NAT e volta pelo IP público. Se algum desses IPs já estiver bloqueado, o agente o libera na hora e registra na auditoria. A lista aparece em **Configurações**, abaixo da whitelist, e a consulta de IP avisa quando o endereço é um deles. Se um MikroTik estiver fora do ar, os IPs que ele informou antes continuam protegidos. Para o IP Cloud, ligue-o no MikroTik (`/ip cloud set ddns-enabled=yes`); sem ele, valem só os endereços das interfaces.
 
@@ -281,6 +282,33 @@ Proteções:
 python3 /opt/f2b-mikrotik/f2b_mikrotik.py --release SEU.IP.PUBLICO
 ```
 O comando encerra o bloqueio por ataque web, honeypot ou retenção. Com o serviço rodando, o IP sai dos MikroTiks em 1 a 2 s.
+
+### Honeypot remoto (sensor em outro servidor)
+Um servidor em outro lugar (por exemplo, um VPS em São Francisco) também pode ser isca. Nele roda só o honeypot, em **modo sensor**: um serviço pequeno, sem banco e sem acesso aos MikroTiks, que grava cada conexão como uma linha JSON em `/var/log/f2b-honeypot/hits.jsonl`. O agente central lê esse arquivo por SSH em tempo real (`tail -F`, como os logs do nginx) e **decide aqui**: whitelist, IPs de saída da rede, modo (bloquear ou só registrar) e tempo de bloqueio são os mesmos do honeypot local. Só a central bloqueia.
+
+**Instalação pelo painel (senha de uso único):**
+1. Em **Fontes → Cadastrar fonte**, escolha **honeypot remoto**, dê um nome (ex.: `sf`), o IP do servidor e a porta do honeypot (padrão 8888, de 1024 a 65535).
+2. Ao salvar, o painel pede o usuário e a senha de um administrador do servidor: o root, ou um usuário com sudo (a mesma senha vale para o sudo). O painel entra **uma única vez**, por SSH com senha, e:
+   - instala o `f2b_honeypot.py` em `/opt/f2b-honeypot` e o serviço `f2b-honeypot` (systemd, usuário `f2bhp`, sem privilégios);
+   - cria o usuário `f2bhp` e grava em `~f2bhp/.ssh/authorized_keys` a chave do agente **presa ao comando** `tail -n 1000 -F` do arquivo do sensor (mesmo que a chave vaze, ela só lê esse arquivo);
+   - libera a porta no `ufw`, se ele estiver ativo;
+   - grava a chave do servidor no `known_hosts` do agente.
+3. A senha não é gravada em lugar nenhum (banco, log ou auditoria). Dali em diante o agente entra só com a chave. A instalação fica na auditoria (`fonte.sensor_instalado` ou `fonte.sensor_falhou`).
+
+Requisitos no servidor remoto: Linux com systemd e `python3`, e login por senha liberado no SSH durante a instalação (depois pode desligar). Libere a porta do honeypot também no firewall do provedor, se houver. Para **atualizar** o sensor depois de atualizar o f2b-mikrotik, use **Instalar** de novo na linha da fonte.
+
+**Sem senha (manual):** como root no servidor remoto, copie o `f2b_honeypot.py` para `/opt/f2b-honeypot/` e:
+```bash
+useradd --system --create-home --home-dir /var/lib/f2b-honeypot --shell /bin/sh f2bhp && usermod -p '*' f2bhp
+install -d -o f2bhp -m 750 /var/log/f2b-honeypot
+install -d -o f2bhp -m 700 ~f2bhp/.ssh
+# cole em ~f2bhp/.ssh/authorized_keys a linha mostrada na aba Fontes (honeypot remoto)
+# serviço: ExecStart=/usr/bin/env python3 /opt/f2b-honeypot/f2b_honeypot.py --sensor --port 8888 --log /var/log/f2b-honeypot/hits.jsonl, User=f2bhp
+```
+
+**Na tela:** a fonte mostra se o sensor está conectado e as conexões das últimas 24 h. No quadro **Honeypot** (Ataques web), a coluna **onde** diz se a conexão chegou neste servidor ou em qual sensor, e o status lista os sensores. O bloqueio aparece como `http:honeypot`, com origem `honeypot@sf:8888`. Se o SSH cair, o sensor continua gravando; ao reconectar, o agente relê as últimas 1000 linhas e pula as que já tinha. Registros mais antigos que o tempo de bloqueio do honeypot são só registrados. Uma queda do sensor aparece nos alertas da visão geral.
+
+**Remover o sensor:** exclua a fonte no painel e, no servidor remoto, `systemctl disable --now f2b-honeypot`, `rm /etc/systemd/system/f2b-honeypot.service`, `rm -r /opt/f2b-honeypot /var/log/f2b-honeypot` e `userdel -r f2bhp`.
 
 ### Nginx atrás de proxy ou CDN (Cloudflare, balanceador)
 Nesse caso, o log grava o IP do **proxy**, e não o do visitante. Bloquear esse IP derrubaria o site para todo mundo. A aba Ataques web avisa quando vê IPs de proxy. Para o log gravar o IP real, use o módulo `real_ip` do nginx (no bloco `http`):

@@ -239,7 +239,7 @@
     <section id="tab-sources" class="tab">
       <div class="toolbar">
         <button class="btn primary" id="source-add" type="button">+ Cadastrar fonte</button>
-        <span class="muted small">Outros servidores com fail2ban. O agente lê por SSH os IPs banidos neles e bloqueia nos MikroTiks. Nada é instalado no servidor remoto.</span>
+        <span class="muted small">Outros servidores lidos por SSH: fail2ban (IPs banidos), logs do nginx (ataques web) e honeypots remotos. O agente decide aqui e bloqueia nos MikroTiks.</span>
       </div>
       <div id="sources-error"></div>
       <div class="table-wrap"><table class="table" id="sources-table"></table></div>
@@ -260,6 +260,14 @@
           <li>Em <span class="mono">~f2blog/.ssh/authorized_keys</span>, cole a linha abaixo (troque o caminho se o log for outro):
             <pre class="code" id="source-authkeys-http">…</pre></li>
           <li>Cadastre a fonte com o tipo <strong>log do nginx</strong> e o usuário <span class="mono">f2blog</span>, e use <strong>Testar conexão</strong>.</li>
+        </ol>
+        <h2 class="mt">Honeypot remoto (sensor em outro servidor)</h2>
+        <ol class="small steps">
+          <li>Cadastre a fonte com o tipo <strong>honeypot remoto</strong>, o IP do servidor e a porta do honeypot (padrão 8888). O usuário <span class="mono">f2bhp</span> é criado pela instalação.</li>
+          <li>Ao salvar, informe o usuário e a senha de um administrador do servidor (root ou alguém com sudo). O painel entra uma vez, instala o serviço <span class="mono">f2b-honeypot</span>, cria o usuário <span class="mono">f2bhp</span> e grava a chave do agente presa à leitura do arquivo. A senha é descartada em seguida. Use <strong>Instalar</strong> de novo para atualizar o sensor depois de atualizar este painel.</li>
+          <li>Requer Linux com systemd e python3 no servidor. Libere a porta no firewall do provedor (o <span class="mono">ufw</span>, se ativo, é liberado pela instalação).</li>
+          <li>Sem senha: crie o usuário e cole em <span class="mono">~f2bhp/.ssh/authorized_keys</span> a linha abaixo (os passos manuais estão no README):
+            <pre class="code" id="source-authkeys-sensor">…</pre></li>
         </ol>
         <p class="muted small">Requer fail2ban 0.11.2 ou mais novo no servidor remoto. Se uma fonte não responder, vale a última lista dela por <strong id="source-stale">24h</strong> (Configurações → Fontes externas).</p>
       </div>
@@ -477,6 +485,25 @@
     </form>
   </dialog>
 
+  <dialog id="sensor-dialog">
+    <form id="sensor-form" method="dialog" autocomplete="off">
+      <h2 id="sensor-dialog-title">Instalar o honeypot remoto</h2>
+      <p class="small">O painel entra <strong>uma única vez</strong> em <span class="mono" id="sensor-host"></span> com o usuário e a senha abaixo, instala ou atualiza o sensor (serviço <span class="mono">f2b-honeypot</span>, porta <span class="mono" id="sensor-port"></span>) e grava a chave do agente. A senha não é guardada em lugar nenhum.</p>
+      <div class="form-grid">
+        <label>Usuário administrador<input name="admin_user" required class="mono" value="root" autocomplete="off"></label>
+        <label>Porta SSH<input name="admin_port" type="number" min="1" max="65535" placeholder="22"></label>
+        <label class="span-2">Senha<input name="password" type="password" required autocomplete="new-password"></label>
+      </div>
+      <p class="muted small">Se não for o root, o usuário precisa poder usar o sudo (a mesma senha é usada para ele). O servidor precisa aceitar login por senha no SSH durante a instalação.</p>
+      <div id="sensor-result"></div>
+      <div class="dialog-actions">
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="sensor-cancel">Fechar</button>
+        <button type="submit" class="btn primary" id="sensor-install">Instalar</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="source-dialog">
     <form id="source-form" method="dialog" autocomplete="off">
       <h2 id="source-dialog-title">Cadastrar fonte</h2>
@@ -484,6 +511,7 @@
         <label class="span-2">Tipo<select name="kind">
           <option value="ssh">fail2ban (lista de IPs banidos)</option>
           <option value="http">log do nginx (ataques web)</option>
+          <option value="honeypot">honeypot remoto (sensor em outro servidor)</option>
         </select></label>
         <label>Nome<input name="name" required maxlength="30" pattern="[A-Za-z0-9_.\-]{1,30}" placeholder="ex.: web01" class="mono"></label>
         <label>Servidor<input name="host" required placeholder="IP ou nome" class="mono"></label>
@@ -491,7 +519,9 @@
         <label>Porta SSH<input name="port" type="number" min="1" max="65535" placeholder="22"></label>
         <label class="span-2" data-kind="ssh">Jails a considerar<input name="jails" placeholder="vazio = todas (ex.: sshd, postfix)"></label>
         <label data-kind="ssh">Ler a cada (s)<input name="interval" type="number" min="60" max="3600" placeholder="300"></label>
-        <label class="span-2" data-kind="http">Arquivo de log no servidor<input name="path" class="mono" placeholder="/var/log/nginx/access.log"></label>
+        <label data-kind="honeypot">Porta do honeypot<input name="listen_port" type="number" min="1024" max="65535" placeholder="8888"></label>
+        <label class="span-2" data-kind="http honeypot">Arquivo de log no servidor<input name="path" class="mono" placeholder="/var/log/nginx/access.log"></label>
+        <p class="span-2 muted small" data-kind="honeypot">Depois de salvar, o painel pede usuário e senha do servidor <strong>uma única vez</strong> para instalar o sensor. A senha não é gravada: dali em diante o agente entra com a chave dele, presa à leitura do arquivo do sensor.</p>
         <label class="check-inline"><input type="checkbox" name="enabled" checked> ativa</label>
       </div>
       <div id="source-test-result"></div>

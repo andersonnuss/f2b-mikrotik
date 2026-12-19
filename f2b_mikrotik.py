@@ -34,6 +34,7 @@ Modos
 import argparse
 import ast
 import binascii
+import collections
 import configparser
 import glob
 import gzip
@@ -57,10 +58,12 @@ import time
 import f2b_ai
 import f2b_honeypot
 import f2b_http
+import f2b_sensor
 import f2b_sources
 import f2b_store
 
-__version__ = "2.12.1"
+__version__ = "2.13"
+SENSOR_SEEN = 3000  # conexoes lembradas por sensor (o tail rele no maximo 1000 ao reconectar)
 
 log = logging.getLogger("f2b-mikrotik")
 
@@ -593,6 +596,8 @@ class Agent:
         self._honeypot_rate = {}  # ip -> (minuto, conexoes): no maximo 60 registros por IP por minuto
         self.analyzer = f2b_http.Analyzer(lambda: self.settings)
         self._http_threads = {}
+        self._sensor_seen = {}  # sensor -> (set, deque) das ultimas conexoes lidas: pula as repetidas ao reconectar
+        self._sensor_lock = threading.Lock()
         self.reload(force=True)
 
     # -- configuracao do banco ------------------------------------------------------
@@ -633,6 +638,7 @@ class Agent:
         if sources_sig != self._sources_sig:  # fonte nova ou alterada: le de novo ja
             self._sources_sig = sources_sig
             self._source_next = {}
+            self._own_ips_now.set()  # servidor cadastrado como fonte tambem e da rede: nunca bloqueado
         self.sources = sources
         self.whitelist = []
         for entry in whitelist:
@@ -764,6 +770,21 @@ class Agent:
                 add(m.group(1), "este servidor")
         except (OSError, subprocess.SubprocessError):
             pass
+        for src in self.sources:  # servidores cadastrados como fonte (fail2ban, nginx, honeypot remoto)
+            if not src["enabled"]:
+                continue
+            origin = "fonte %s" % src["name"]
+            try:
+                addrs = {a[4][0] for a in socket.getaddrinfo(src["host"].strip("[]"), None, proto=socket.IPPROTO_TCP)}
+            except (OSError, UnicodeError):
+                addrs = None
+            if addrs is None:  # sem DNS agora: mantem o que ja sabia
+                errors_src = [ip for ip, origins in self.own_ips.items() if origin in origins]
+                for ip in errors_src:
+                    add(ip, origin)
+                continue
+            for a in addrs:
+                add(a.split("%")[0], origin)
         if errors:  # roteador fora do ar: mantem o que ele tinha informado antes
             for ip, origins in self.own_ips.items():
                 for origin in origins:
@@ -967,18 +988,24 @@ class Agent:
 
     def _sync_http_sources(self):
         """Uma conexao SSH (tail -F) por fonte de log HTTP ativa; reinicia a que mudou."""
-        wanted = {s["id"]: s for s in self.sources if s["kind"] == "http" and s["enabled"]}
+        wanted = {s["id"]: s for s in self.sources if s["kind"] in ("http", "honeypot") and s["enabled"]}
         for sid, (thread, src) in list(self._http_threads.items()):
             if wanted.get(sid) != src:
                 thread.stop()
                 del self._http_threads[sid]
         for sid, src in wanted.items():
             if sid not in self._http_threads:
-                thread = f2b_http.RemoteLog(self.ssh, src, lambda s, line: self.on_http_line(s["name"], line),
-                                            lambda err, s=src: self._http_state(s, err))
+                if src["kind"] == "honeypot":
+                    thread = f2b_http.RemoteLog(self.ssh, src, self.on_sensor_line,
+                                                lambda err, s=src: self._sensor_state(s, err),
+                                                remote=f2b_sensor.tail_command(src["path"]))
+                else:
+                    thread = f2b_http.RemoteLog(self.ssh, src, lambda s, line: self.on_http_line(s["name"], line),
+                                                lambda err, s=src: self._http_state(s, err))
                 thread.start()
                 self._http_threads[sid] = (thread, src)
-                log.info("log HTTP [%s]: acompanhando %s:%s", src["name"], src["host"], src["path"])
+                log.info("%s [%s]: acompanhando %s:%s", "honeypot remoto" if src["kind"] == "honeypot" else "log HTTP",
+                         src["name"], src["host"], src["path"])
 
     def local_http_logs(self):
         """Logs HTTP desta maquina: config.ini + descobertos no nginx (compativeis) + extras - ignorados."""
@@ -1184,22 +1211,30 @@ class Agent:
             self._clear_error("honeypot", "honeypot ouvindo novamente")
             log.info("honeypot: ouvindo em %s:%d (%s)", self.honeypot_bind, port, self.settings["honeypot_mode"])
 
-    def on_honeypot_hit(self, info):
-        """Alguem conectou no honeypot: registra e bloqueia o IP (salvo whitelist, rede privada e Cloudflare)."""
+    def on_honeypot_hit(self, info, sensor=""):
+        """Alguem conectou no honeypot (deste servidor ou de um sensor remoto): registra e bloqueia o IP
+        (salvo whitelist, IPs de saida da rede, rede privada e Cloudflare)."""
         ip, now = info["ip"], int(time.time())
+        ts = min(int(info.get("ts") or now), now)  # sensor com relogio adiantado nao grava no futuro
         entry = normalize_ip(ip)
         protected = self._protected(ip, entry)
         outcome = "protegido" if protected else (
             "observado" if self.settings["honeypot_mode"] == "observar" or self.dry_run else "bloqueado")
+        reason = protected or ""
+        block_time = f2b_store.parse_duration(self.settings["honeypot_block_time"]) or 0
+        if outcome == "bloqueado" and block_time and now - ts > block_time:
+            outcome, reason = "observado", "registro antigo do sensor (de %s)" % time.strftime(
+                "%Y-%m-%d %H:%M", time.localtime(ts))
+        where = ("honeypot@%s:%d" % (sensor, info["port"])) if sensor else "honeypot:%d" % info["port"]
         try:
             if outcome == "bloqueado":
                 settings = dict(self.settings, http_block_time=self.settings["honeypot_block_time"])
-                blk = self.store.http_block(str(entry), "honeypot", "honeypot:%d" % info["port"], settings, now)
+                blk = self.store.http_block(str(entry), "honeypot", where, settings, now)
                 if blk:
-                    log.info("BLOQUEADO pelo honeypot: %s ate %s (porta %d, %s)", blk["ip"],
-                             time.strftime("%Y-%m-%d %H:%M", time.localtime(blk["release_at"])), info["port"],
-                             info["protocol"])
-                    self.record([(now, "ban", blk["ip"], "http:honeypot", "honeypot:%d" % info["port"])])
+                    log.info("BLOQUEADO pelo honeypot%s: %s ate %s (porta %d, %s)", (" " + sensor) if sensor else "",
+                             blk["ip"], time.strftime("%Y-%m-%d %H:%M", time.localtime(blk["release_at"])),
+                             info["port"], info["protocol"])
+                    self.record([(now, "ban", blk["ip"], "http:honeypot", where)])
                     self._sources_changed.set()
                 else:
                     outcome = "ja bloqueado"
@@ -1210,12 +1245,45 @@ class Agent:
                 self._honeypot_rate = {k: v for k, v in self._honeypot_rate.items() if v[0] == now // 60}
             if count > 60:
                 return  # rajada do mesmo IP: o resto do minuto nao vai para o banco nem para o log
-            self.store.honeypot_hit_add(dict(info, ts=now, outcome=outcome, reason=protected or ""))
+            self.store.honeypot_hit_add(dict(info, ts=ts, outcome=outcome, reason=reason, sensor=sensor))
             what = ("%s %s" % (info["method"], info["path"])) if info["protocol"] == "http" else info["detail"]
-            log.info("HONEYPOT porta %d: %s (%s%s) %s -> %s", info["port"], ip, info["protocol"],
+            log.info("HONEYPOT %sporta %d: %s (%s%s) %s -> %s", (sensor + " ") if sensor else "", info["port"], ip,
+                     info["protocol"],
                      (" " + info["host"]) if info["host"] else "", what[:120], outcome)
         except sqlite3.Error as e:
             self._report_error("banco", "falha ao registrar a conexao no honeypot: %s" % e)
+
+    def on_sensor_line(self, src, line):
+        """Uma linha do arquivo de um sensor remoto (lido por SSH). Ao reconectar o agente rele as
+        ultimas linhas: as ja vistas (mesmo instante, IP, porta de origem e porta) sao puladas."""
+        hit = f2b_sensor.parse_line(line)
+        if hit is None:
+            return
+        name = src["name"]
+        key = (hit["ts"], hit["ip"], hit["src_port"], hit["port"])
+        with self._sensor_lock:
+            if name not in self._sensor_seen:
+                try:
+                    recent = self.store.sensor_seen(name, SENSOR_SEEN)
+                except sqlite3.Error:
+                    recent = []
+                self._sensor_seen[name] = (set(recent), collections.deque(recent))
+            seen, order = self._sensor_seen[name]
+            if key in seen:
+                return
+            seen.add(key)
+            order.append(key)
+            while len(order) > SENSOR_SEEN:
+                seen.discard(order.popleft())
+            self.on_honeypot_hit(hit, sensor=name)
+
+    def _sensor_state(self, src, error):
+        key = "sensor:" + src["id"]
+        self._health(key, "sensor", src["name"], error)
+        if error:
+            self._report_error(key, "falha ao ler o honeypot remoto [%s] %s: %s" % (src["name"], src["host"], error))
+        else:
+            self._clear_error(key, "honeypot remoto [%s] conectado" % src["name"])
 
     def on_unban(self, key, jails, ts=None):
         """O fail2ban liberou um IP: mantem bloqueado no MikroTik pelo periodo de retencao."""
