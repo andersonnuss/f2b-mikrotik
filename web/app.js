@@ -238,7 +238,8 @@ function renderOverview() {
 // saude: alertas de roteadores, fontes e fail2ban, e o titulo da aba do navegador
 // ---------------------------------------------------------------------------
 function alertText(a) {
-  const what = { roteador: `MikroTik ${a.name}`, fonte: `Fonte ${a.name}`, http: `Log HTTP ${a.name}` }[a.kind]
+  const what = { roteador: `MikroTik ${a.name}`, fonte: `Fonte ${a.name}`, http: `Log HTTP ${a.name}`,
+    ia: "Triagem por IA", honeypot: "Honeypot" }[a.kind]
     || "fail2ban deste servidor";
   if (a.stale) return [`${what}: lista expirada`, `sem resposta desde ${fmtTs(a.last_ok)}; os IPs dela deixaram de valer`];
   if (a.level === "bad") {
@@ -657,6 +658,9 @@ function renderCheck(c) {
   facts.push(`País: ${c.is_network ? "da rede: " : ""}${countryLabel(ci.cc)}`
     + (geoSource ? ` <span class="muted small">(${geoSource})</span>` : "")
     + (ci.asn || ci.as_name ? ` · provedor: ${esc([ci.asn, ci.as_name].filter(Boolean).join(" "))}` : ""));
+  if (c.honeypot && c.honeypot.length) {
+    facts.push(`<strong>Conectou no honeypot</strong> ${c.honeypot.length === 5 ? "5 ou mais vezes" : `${c.honeypot.length} vez(es)`}, a última em ${fmtTs(c.honeypot[0].ts)} (porta ${c.honeypot[0].port}, ${esc(c.honeypot[0].protocol)}${c.honeypot[0].host ? `, ${esc(c.honeypot[0].host)}` : ""}).`);
+  }
   if (c.http && c.http.block) {
     facts.push(`<strong>Bloqueado por ataque web</strong> (${esc(c.http.block.rule)}, em ${esc(c.http.block.server)}) até ${fmtTs(c.http.block.release_at)}`
       + (c.http.block.cycles > 1 ? `, ${c.http.block.cycles}ª reincidência` : "") + ".");
@@ -947,6 +951,7 @@ function renderHttp() {
         <td><span class="st ${cls}">${esc(label)}</span></td><td class="num">${r.count}</td><td class="num">${r.ips}</td></tr>`;
     }).join("") + "</tbody>";
   renderAi(d.ai);
+  renderHoneypot(d.honeypot);
   $("#combo-hits").innerHTML = d.combo_hits.length
     ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>regra combinada</th><th>resultado</th><th>detecções na janela</th><th>site (Host)</th><th>servidor</th></tr></thead><tbody>"
       + d.combo_hits.map((h) => {
@@ -999,6 +1004,28 @@ function renderHttp() {
 ["#http-hours", "#http-rule", "#http-server"].forEach((sel) => $(sel).addEventListener("change", loadHttp));
 let httpTextTimer = null;
 $("#http-text").addEventListener("input", () => { clearTimeout(httpTextTimer); httpTextTimer = setTimeout(loadHttp, 400); });
+
+// honeypot: conexoes recebidas na porta isca
+const HP_OUTCOME = { bloqueado: ["st-bad", "bloqueado"], "ja bloqueado": ["st-muted", "já bloqueado"],
+  observado: ["st-warn", "teria bloqueado"], protegido: ["st-info", "protegido"] };
+function renderHoneypot(hp) {
+  const h = hp.health;
+  $("#hp-status").innerHTML = !hp.enabled ? "· desligado (Configurações → Honeypot)"
+    : `· porta <span class="mono">${esc(hp.bind)}:${hp.port}</span>, ${hp.mode === "bloquear" ? `bloqueia por ${esc(hp.block_time)}` : "só registra"} · `
+      + (h && h.fails ? `<span class="st st-bad">falhando</span> ${esc(h.last_error)}` : (h ? '<span class="st st-ok">ouvindo</span>' : "iniciando…"))
+      + ` · ${hp.totals.n} conexão(ões) de ${hp.totals.ips} IP(s), ${hp.totals.blocked} bloqueado(s) no período`;
+  $("#hp-hits").innerHTML = hp.hits.length
+    ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>protocolo</th><th>site (Host / SNI)</th><th>o que mandou</th><th>resultado</th></tr></thead><tbody>"
+      + hp.hits.map((x) => {
+        const [cls, label] = HP_OUTCOME[x.outcome] || ["", x.outcome];
+        const what = x.protocol === "http" ? `${x.method} ${x.path}` : x.detail;
+        return `<tr><td class="nowrap small">${fmtTs(x.ts)}</td><td>${ipCell(x.ip, null)}</td><td class="nowrap">${countryLabel(x.country)}</td>
+          <td><span class="pill">${esc(x.protocol)}</span></td><td class="mono small">${x.host ? esc(x.host) : '<span class="muted">—</span>'}</td>
+          <td class="mono small req" title="${esc(what)}${x.ua ? ` · ${esc(x.ua)}` : ""}">${esc(what.slice(0, 90))}${x.ua ? `<div class="muted">${esc(x.ua.slice(0, 60))}</div>` : ""}</td>
+          <td class="nowrap"><span class="st ${cls}">${esc(label)}</span>${x.reason ? ` <span class="muted small">${esc(x.reason)}</span>` : ""}</td></tr>`;
+      }).join("") + "</tbody>"
+    : `<tbody><tr><td class="empty">${hp.enabled ? "nenhuma conexão no período" : "honeypot desligado"}</td></tr></tbody>`;
+}
 
 // triagem por IA: sugestoes que o operador bloqueia ou descarta
 const VERDICT_VIEW = { malicioso: "st-bad", suspeito: "st-warn", legitimo: "st-ok" };

@@ -555,6 +555,8 @@ class Panel:
                 continue
             if h["kind"] == "ia" and not self.agent.settings.get("ai_enabled"):
                 continue
+            if h["kind"] == "honeypot" and not self.agent.settings.get("honeypot_enabled"):
+                continue
             if h["fails"]:
                 alerts.append(dict(h, level="bad"))
             elif h["fails_6h"]:
@@ -588,6 +590,7 @@ class Panel:
                   "history": self.history(target), "meta": self.meta(), "hold": None}
         if not core.is_network(target):
             web = next((r for r in self.store.http_blocks_active() if r["ip"] == str(target)), None)
+            result["honeypot"] = self.store.honeypot_hits(0, 5, str(target))
             result["http"] = {"block": web, "detections": self.store.query(
                 "SELECT ts, rule, server, host, method, path, status, action FROM http_detections WHERE ip = ? "
                 "ORDER BY id DESC LIMIT 10", (str(target),))}
@@ -917,6 +920,7 @@ class Panel:
             "detections": detections, "top_ips": top, "blocks": blocks, "servers": servers, "server_names": names,
             "proxy_suspects": sorted({r["ip"] for r in detections + top if r["proxy"] in ("cloudflare", "privado")}),
             "ai": self.ai_info(since),
+            "honeypot": self.honeypot_info(since),
             "combo_hits": [dict(h, country=self.country(h["ip"])) for h in self.store.combo_hits(since)],
         }
 
@@ -954,6 +958,20 @@ class Panel:
             diff = self.store.update_settings(values, who, ip)
         self.refresh(force=True)
         return dict(self.http_logs(), changed=sorted(diff))
+
+    # -- honeypot ---------------------------------------------------------------------
+    def honeypot_info(self, since):
+        s = self.agent.settings
+        hits = self.store.honeypot_hits(since, 200)
+        for h in hits:
+            h["country"] = self.country(h["ip"])
+        totals = self.store.query("SELECT COUNT(*) AS n, COUNT(DISTINCT ip) AS ips, "
+                                  "COUNT(DISTINCT CASE WHEN outcome = 'bloqueado' THEN ip END) AS blocked "
+                                  "FROM honeypot_hits WHERE ts >= ?", (since,))[0]
+        health = next((h for h in self.store.health() if h["key"] == "honeypot"), None)
+        return {"enabled": bool(s["honeypot_enabled"]), "port": s["honeypot_port"], "mode": s["honeypot_mode"],
+                "block_time": s["honeypot_block_time"], "bind": self.agent.honeypot_bind, "health": health,
+                "totals": totals, "hits": hits}
 
     # -- regras combinadas ---------------------------------------------------------------
     def combos(self):

@@ -28,6 +28,11 @@
 # 5) (Opcional) IPv6 - somente se "replicar tambem IPv6" estiver marcado no painel
 # /ipv6 firewall raw add chain=prerouting in-interface-list=WAN src-address-list=fail2ban action=drop comment="f2b-mikrotik: descarta IPs banidos pelo fail2ban"
 
+# 6) (Opcional) Honeypot - somente se o servidor fica atras deste MikroTik (sem IP publico proprio).
+#    Encaminha a porta isca da WAN para o servidor; quem conectar e bloqueado pelo f2b-mikrotik.
+#    Troque 192.168.88.10 pelo IP do servidor e 8888 pela porta configurada no painel.
+# /ip firewall nat add chain=dstnat in-interface-list=WAN protocol=tcp dst-port=8888 action=dst-nat to-addresses=192.168.88.10 to-ports=8888 comment="f2b-mikrotik: honeypot"
+
 # Conferir:
 #   /ip firewall address-list print where list=fail2ban
 #   /ip firewall raw print stats

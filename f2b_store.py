@@ -75,6 +75,11 @@ SETTINGS = {
     "ai_min_requests": ("int", 3, 1, 100, "requisicoes estranhas para um IP entrar na triagem"),
     "ai_model": ("token", "claude-opus-5-5", None, None, "modelo do claude (ex.: claude-opus-5-5, sonnet)"),
     "ai_budget_usd": ("float", 0.5, 0.05, 20, "gasto maximo por rodada (US$)"),
+    # honeypot (f2b_honeypot.py): porta que ninguem legitimo usa; quem conecta e bloqueado
+    "honeypot_enabled": ("bool", False, None, None, "honeypot ligado"),
+    "honeypot_port": ("int", 8888, 1024, 65535, "porta do honeypot"),
+    "honeypot_mode": ("choice", "bloquear", ("observar", "bloquear"), None, "honeypot: bloquear ou so registrar"),
+    "honeypot_block_time": ("duration", "7d", None, None, "bloqueio de quem conecta no honeypot (ex.: 7d)"),
 }
 HEALTH_WINDOW = 86400  # falhas recentes guardadas por roteador/fonte (para o alerta de instabilidade)
 SOURCE_KINDS = ("ssh", "http")  # ssh = fail2ban remoto; http = log do nginx remoto (f2b_http.py)
@@ -235,6 +240,13 @@ class ConfigStore:
                 all_rules TEXT NOT NULL DEFAULT '', any_rules TEXT NOT NULL DEFAULT '', window INTEGER NOT NULL,
                 block TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 0, created_at INTEGER, created_by TEXT,
                 updated_at INTEGER, updated_by TEXT, mode TEXT NOT NULL DEFAULT 'desligada');
+            CREATE TABLE IF NOT EXISTS honeypot_hits (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                ip TEXT NOT NULL, port INTEGER NOT NULL, src_port INTEGER, protocol TEXT NOT NULL DEFAULT '',
+                method TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', host TEXT NOT NULL DEFAULT '',
+                ua TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL DEFAULT 0,
+                outcome TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '');
+            CREATE INDEX IF NOT EXISTS honeypot_hits_ts ON honeypot_hits (ts);
+            CREATE INDEX IF NOT EXISTS honeypot_hits_ip ON honeypot_hits (ip);
             CREATE TABLE IF NOT EXISTS combo_hits (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
                 ip TEXT NOT NULL, combo_id TEXT NOT NULL, combo_name TEXT NOT NULL, outcome TEXT NOT NULL,
                 reason TEXT NOT NULL DEFAULT '', rules TEXT NOT NULL DEFAULT '', server TEXT NOT NULL DEFAULT '',
@@ -818,6 +830,7 @@ class ConfigStore:
         with self.lock:
             self.db.execute("DELETE FROM ai_runs WHERE ts < ?", (now() - days * 86400,))
             self.db.execute("DELETE FROM combo_hits WHERE ts < ?", (now() - days * 86400,))
+            self.db.execute("DELETE FROM honeypot_hits WHERE ts < ?", (now() - days * 86400,))
             self.db.execute("DELETE FROM ai_verdicts WHERE ts < ?", (now() - days * 86400,))
             return self.db.execute("DELETE FROM http_detections WHERE ts < ?", (now() - days * 86400,)).rowcount
 
@@ -962,6 +975,21 @@ class ConfigStore:
             db.execute("DELETE FROM http_combos WHERE id = ?", (cid,))
         self.audit(actor, "http.combo_removida", combo["name"], None, ip)
         return combo
+
+    def honeypot_hit_add(self, h):
+        with self.lock:
+            self.db.execute("INSERT INTO honeypot_hits (ts, ip, port, src_port, protocol, method, path, host, ua, detail, "
+                            "bytes, outcome, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (h.get("ts") or now(), h["ip"], h["port"], h.get("src_port"), h.get("protocol", ""),
+                             h.get("method", ""), h.get("path", "")[:300], h.get("host", "")[:255], h.get("ua", "")[:200],
+                             h.get("detail", "")[:300], h.get("bytes", 0), h["outcome"], h.get("reason", "")))
+
+    def honeypot_hits(self, since, limit=200, ip=None):
+        sql, args = "SELECT * FROM honeypot_hits WHERE ts >= ?", [since]
+        if ip:
+            sql += " AND ip = ?"
+            args.append(ip)
+        return self.query(sql + " ORDER BY id DESC LIMIT ?", tuple(args) + (limit,))
 
     def combo_hit_add(self, hit):
         """Registro das atuacoes: bloqueado, observado (teria bloqueado) ou protegido."""

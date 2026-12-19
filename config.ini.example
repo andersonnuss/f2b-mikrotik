@@ -53,6 +53,11 @@ run_as = f2b-ia
 ; --bare (sem hooks, MCP nem CLAUDE.md). Vazio = usa o login do claude do usuario de run_as.
 api_key_file =
 
+[honeypot]
+; endereco onde o honeypot ouve (porta, modo e tempo de bloqueio ficam no painel: Configuracoes -> Honeypot).
+; 0.0.0.0 = todas as interfaces IPv4; :: = IPv4 e IPv6
+bind = 0.0.0.0
+
 [web]
 ; painel web (f2b_web.py). Use 127.0.0.1 para aceitar so acessos locais.
 bind = 0.0.0.0

@@ -210,6 +210,10 @@
           </div>
       </div>
       <div class="card mt">
+        <h2>Honeypot <span class="muted small" id="hp-status"></span></h2>
+        <div class="table-wrap"><table class="table" id="hp-hits"></table></div>
+      </div>
+      <div class="card mt">
         <h2>Regras combinadas: atuações <span class="muted small">(bloqueou, teria bloqueado em observação, ou IP protegido)</span></h2>
         <div class="table-wrap"><table class="table" id="combo-hits"></table></div>
       </div>
@@ -314,6 +318,17 @@
             <label>Requisições estranhas para entrar<input name="ai_min_requests" type="number" min="1" max="100"></label>
             <label>Gasto máximo por rodada (US$)<input name="ai_budget_usd" type="number" min="0.05" max="20" step="0.05"></label>
             <label class="span-2">Modelo<input name="ai_model" class="mono" placeholder="claude-opus-5-5"></label>
+          </div>
+          <h2 class="mt">Honeypot <span class="muted small">(porta que ninguém legítimo usa: quem conecta é bloqueado)</span></h2>
+          <p class="muted small">O agente abre a porta neste servidor e registra toda conexão (IP, requisição HTTP, site do TLS, banner SSH ou os primeiros bytes). Para receber tráfego da internet, a porta precisa estar exposta (IP público ou dst-nat no MikroTik). Whitelist, redes privadas e Cloudflare nunca são bloqueadas.</p>
+          <div class="form-grid">
+            <label class="check-inline span-2"><input type="checkbox" name="honeypot_enabled"> ligar o honeypot</label>
+            <label>Porta<input name="honeypot_port" type="number" min="1024" max="65535"></label>
+            <label>Ao receber uma conexão<select name="honeypot_mode">
+              <option value="bloquear">bloquear o IP</option>
+              <option value="observar">só registrar (observação)</option>
+            </select></label>
+            <label>Bloquear por<input name="honeypot_block_time" class="mono" placeholder="ex.: 7d"></label>
           </div>
           <h2 class="mt">Histórico e auditoria</h2>
           <div class="form-grid">

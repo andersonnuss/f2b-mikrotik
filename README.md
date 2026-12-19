@@ -236,6 +236,39 @@ Uma rodada sem nada a enviar também aparece ("nada a enviar"), o que mostra que
 
 Erros comuns: `Invalid API key` ou `Please run /login` (falta autenticar: chave em `api_key_file` ou login do usuário `f2b-ia`); `nao foi possivel executar o claude` (caminho errado em `[ai] claude`); `usuario ... de [ai] run_as nao existe`.
 
+### Honeypot (porta isca)
+
+Uma porta que nenhum serviço legítimo usa (padrão **8888**). O agente a abre neste servidor e **registra toda conexão** que chega:
+- o IP e a porta de origem;
+- o que o visitante mandou:
+  - **HTTP**: método, caminho, Host e User-Agent (e recebe um 404 genérico);
+  - **TLS**: o site pedido (SNI);
+  - **SSH**: o banner do cliente;
+  - **outros protocolos**: os primeiros bytes;
+  - **conexão sem dados**: fica registrada assim.
+
+Em seguida, **bloqueia o IP nos MikroTiks** em 1 a 2 s, como `http:honeypot` (padrão: 7 dias, dobrando na reincidência).
+
+Para ativar, vá em **Configurações → Honeypot**: ligue, escolha a porta (1024 a 65535), o que fazer ao receber uma conexão (bloquear ou só registrar) e o tempo de bloqueio. O agente abre, troca ou fecha a porta sem reiniciar. O endereço de escuta fica em `[honeypot] bind` no `config.ini` (padrão `0.0.0.0`; use `::` para IPv4 e IPv6).
+
+**A porta precisa estar exposta na internet:**
+- **servidor com IP público:** libere a porta no firewall do servidor (ex.: `ufw allow 8888/tcp`);
+- **servidor atrás do MikroTik:** encaminhe a porta da WAN para o servidor (dst-nat). A regra pronta está no `mikrotik-setup.rsc` (item 6):
+  ```
+  /ip firewall nat add chain=dstnat in-interface-list=WAN protocol=tcp dst-port=8888 action=dst-nat to-addresses=IP-DO-SERVIDOR to-ports=8888 comment="f2b-mikrotik: honeypot"
+  ```
+
+Depois do bloqueio, a regra `raw` do MikroTik descarta tudo o que vem desse IP, antes do NAT. O atacante perde o acesso a todos os seus serviços, não só ao honeypot.
+
+Proteções:
+- **Nunca bloqueados:** whitelist, redes privadas e Cloudflare aparecem como **protegido**. Para testar o honeypot de fora, ponha o seu IP na whitelist.
+- **Limites:**
+  - até 64 conexões simultâneas;
+  - 3 s e 4 KB de leitura por conexão;
+  - no máximo 60 registros por IP por minuto, para uma rajada não lotar o banco.
+
+**Na tela:** a aba Ataques web ganha o quadro **Honeypot**, com o status (ouvindo ou com erro, por exemplo porta ocupada), os totais do período e cada conexão (IP, país, protocolo, site, o que mandou e o resultado: bloqueado, já bloqueado, teria bloqueado ou protegido). A consulta de IP também mostra se ele conectou no honeypot. Erros de abertura da porta aparecem nos alertas da visão geral.
+
 ### Nginx atrás de proxy ou CDN (Cloudflare, balanceador)
 Nesse caso, o log grava o IP do **proxy**, e não o do visitante. Bloquear esse IP derrubaria o site para todo mundo. A aba Ataques web avisa quando vê IPs de proxy. Para o log gravar o IP real, use o módulo `real_ip` do nginx (no bloco `http`):
 ```nginx
@@ -419,6 +452,7 @@ Só o que não pode ser alterado pela web:
 | `[agent]` | `config_db`, `events_db`, `logfile`, `log_level`, `lockfile`, `ssh_client`, `ssh_keygen`, `ssh_dir` |
 | `[http]` | `logs` (logs fixos desta máquina), `name`, `nginx` (comando para ler a configuração) |
 | `[ai]` | `claude` (comando do Claude Code), `run_as` (usuário que o roda), `api_key_file` (chave de API) |
+| `[honeypot]` | `bind` (endereço de escuta do honeypot) |
 | `[web]` | `bind`, `port` (padrão 8088), `tls_cert`, `tls_key`, `public_url`, `google_client_id`, `google_client_secret`, `geo_file` e `password` (senha **inicial** do admin, usada só na primeira subida) |
 
 ## Observabilidade

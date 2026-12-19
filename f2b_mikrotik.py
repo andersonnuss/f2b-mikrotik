@@ -55,11 +55,12 @@ import threading
 import time
 
 import f2b_ai
+import f2b_honeypot
 import f2b_http
 import f2b_sources
 import f2b_store
 
-__version__ = "2.9.0"
+__version__ = "2.10.0"
 
 log = logging.getLogger("f2b-mikrotik")
 
@@ -581,6 +582,11 @@ class Agent:
         self.ai_cli = shlex.split(cfg["ai"].get("claude", "").strip() or "claude")
         self.ai_run_as = cfg["ai"].get("run_as", "").strip()
         self.ai_key_file = cfg["ai"].get("api_key_file", "").strip()
+        # honeypot: endereco de escuta no config.ini; porta, modo e tempo no painel
+        self.honeypot_bind = cfg["honeypot"].get("bind", "").strip() or "0.0.0.0"
+        self._honeypot = None
+        self._honeypot_cfg = None
+        self._honeypot_rate = {}  # ip -> (minuto, conexoes): no maximo 60 registros por IP por minuto
         self.analyzer = f2b_http.Analyzer(lambda: self.settings)
         self._http_threads = {}
         self.reload(force=True)
@@ -1066,6 +1072,65 @@ class Agent:
             except Exception:
                 log.exception("erro inesperado na triagem por IA")
 
+    # -- honeypot ---------------------------------------------------------------------
+    def _sync_honeypot(self):
+        """Liga, desliga ou troca a porta do honeypot conforme as configuracoes (sem reiniciar)."""
+        want = (bool(self.settings["honeypot_enabled"]), int(self.settings["honeypot_port"]))
+        if want == self._honeypot_cfg:
+            return
+        if self._honeypot is not None:
+            self._honeypot.stop()
+            self._honeypot = None
+            log.info("honeypot: porta %d fechada", self._honeypot_cfg[1])
+        self._honeypot_cfg = want
+        if want[0]:
+            self._honeypot = f2b_honeypot.Honeypot(self.honeypot_bind, want[1], self.on_honeypot_hit,
+                                                   self._honeypot_state)
+            self._honeypot.start()
+
+    def _honeypot_state(self, error):
+        port = self._honeypot_cfg[1] if self._honeypot_cfg else 0
+        self._health("honeypot", "honeypot", "honeypot %s:%d" % (self.honeypot_bind, port), error)
+        if error:
+            self._report_error("honeypot", "honeypot: %s" % error)
+        else:
+            self._clear_error("honeypot", "honeypot ouvindo novamente")
+            log.info("honeypot: ouvindo em %s:%d (%s)", self.honeypot_bind, port, self.settings["honeypot_mode"])
+
+    def on_honeypot_hit(self, info):
+        """Alguem conectou no honeypot: registra e bloqueia o IP (salvo whitelist, rede privada e Cloudflare)."""
+        ip, now = info["ip"], int(time.time())
+        entry = normalize_ip(ip)
+        protected = f2b_http.proxy_kind(ip) or ("whitelist" if entry is None or self._whitelisted(entry) else None) \
+            or (None if entry.version in self.families else "IPv6 desativado")
+        outcome = "protegido" if protected else (
+            "observado" if self.settings["honeypot_mode"] == "observar" or self.dry_run else "bloqueado")
+        try:
+            if outcome == "bloqueado":
+                settings = dict(self.settings, http_block_time=self.settings["honeypot_block_time"])
+                blk = self.store.http_block(str(entry), "honeypot", "honeypot:%d" % info["port"], settings, now)
+                if blk:
+                    log.info("BLOQUEADO pelo honeypot: %s ate %s (porta %d, %s)", blk["ip"],
+                             time.strftime("%Y-%m-%d %H:%M", time.localtime(blk["release_at"])), info["port"],
+                             info["protocol"])
+                    self.record([(now, "ban", blk["ip"], "http:honeypot", "honeypot:%d" % info["port"])])
+                    self._sources_changed.set()
+                else:
+                    outcome = "ja bloqueado"
+            minute, count = self._honeypot_rate.get(ip, (0, 0))
+            count = count + 1 if minute == now // 60 else 1
+            self._honeypot_rate[ip] = (now // 60, count)
+            if len(self._honeypot_rate) > 10000:
+                self._honeypot_rate = {k: v for k, v in self._honeypot_rate.items() if v[0] == now // 60}
+            if count > 60:
+                return  # rajada do mesmo IP: o resto do minuto nao vai para o banco nem para o log
+            self.store.honeypot_hit_add(dict(info, ts=now, outcome=outcome, reason=protected or ""))
+            what = ("%s %s" % (info["method"], info["path"])) if info["protocol"] == "http" else info["detail"]
+            log.info("HONEYPOT porta %d: %s (%s%s) %s -> %s", info["port"], ip, info["protocol"],
+                     (" " + info["host"]) if info["host"] else "", what[:120], outcome)
+        except sqlite3.Error as e:
+            self._report_error("banco", "falha ao registrar a conexao no honeypot: %s" % e)
+
     def on_unban(self, key, jails, ts=None):
         """O fail2ban liberou um IP: mantem bloqueado no MikroTik pelo periodo de retencao."""
         if not f2b_store.parse_duration(self.settings["router_hold"]):
@@ -1471,6 +1536,7 @@ class Agent:
         threading.Thread(target=self._watch_local_http, daemon=True, name="http-local").start()
         threading.Thread(target=self._ai_loop, daemon=True, name="ia").start()
         self._sync_http_sources()
+        self._sync_honeypot()
         self.audit("agente.iniciado", __version__, {"roteadores": self.describe_routers()})
         bl_snapshot = self._blacklist_snapshot()
         f2b_snapshot = None  # so usado sem log do fail2ban: eventos deduzidos entre sincronizacoes
@@ -1522,6 +1588,7 @@ class Agent:
                 if self.reload():
                     changed = True
                     self._sync_http_sources()
+                    self._sync_honeypot()
                     snapshot = self._blacklist_snapshot()
                     self._record_diff(bl_snapshot, snapshot, "bl-add", "bl-del", BLACKLIST_TAG)
                     bl_snapshot = snapshot
@@ -1551,6 +1618,8 @@ class Agent:
             time.sleep(0.5)
         for thread, _src in self._http_threads.values():
             thread.stop()
+        if self._honeypot is not None:
+            self._honeypot.stop()
         self.audit("agente.encerrado", __version__)
         log.info("agente finalizado")
 
@@ -1575,6 +1644,7 @@ DEFAULTS = {
               "ssh_client": "/usr/bin/ssh", "ssh_keygen": "/usr/bin/ssh-keygen", "ssh_dir": "/var/lib/f2b-mikrotik/ssh"},
     "http": {"logs": "", "name": "local", "nginx": "nginx"},
     "ai": {"claude": "claude", "run_as": "", "api_key_file": ""},
+    "honeypot": {"bind": "0.0.0.0"},
     "web": {"bind": "0.0.0.0", "port": "8088", "username": "admin", "password": "",
             "tls_cert": "", "tls_key": "", "geoip": "yes", "geo_file": "/var/lib/f2b-mikrotik/geo.tsv.gz",
             "geo_provider": "rir", "ipinfo_token": "", "geo_cache_days": "180","ipinfo_url": "",
