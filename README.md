@@ -388,11 +388,12 @@ As credenciais ficam no `config.ini` e não no painel pelo mesmo motivo dos cami
 ### Abas
 
 - **Este IP está bloqueado?** Diz em quais roteadores o IP está bloqueado e por quê: jail, blacklist (com a validade) ou dentro de uma rede bloqueada. Mostra também país, provedor e histórico. Avisa quando o IP deveria estar bloqueado e não está, ou quando está na whitelist, e traz botões para desbanir e para incluir na blacklist ou tirar dela.
-- **Visão geral:** o estado de cada roteador e a tabela única de bloqueios, com fail2ban (deste servidor e das fontes externas), blacklist e cada MikroTik, mais país e quantidade de bloqueios. Também tem:
+- **Visão geral:** o estado de cada roteador e a tabela única de bloqueios, com fail2ban (deste servidor e das fontes externas), blacklist, retenções, **bloqueios por ataque web e honeypot** (`http:<regra>` na coluna origem) e cada MikroTik, mais país e quantidade de bloqueios. A tabela abre ordenada pelo **bloqueio mais recente**. Um clique no cabeçalho (IP, país, provedor, bloqueios, bloqueado em, origem, blacklist) ordena por ela, e outro clique inverte a ordem. O painel lembra a escolha. Também tem:
   - **alertas** de roteador ou fonte com falha agora (vermelho) ou instável nas últimas 6 h (amarelo), com o último erro;
   - **chips** com os países e provedores mais frequentes, que filtram a tabela com um clique;
   - **exportação** em CSV ou JSON do que está filtrado na tela, registrada na auditoria;
-  - a blacklist, com o formulário para incluir e o botão **Importar reincidentes**.
+  - a blacklist, com o formulário para incluir e o botão **Importar reincidentes**;
+  - o **cadastro da whitelist** (incluir com descrição e remover; só administrador), com os IPs de saída da rede que também são protegidos.
 - **Estatísticas:** bloqueios e desbloqueios por hora (24 h e 7 dias) ou por dia (30 dias, 90 dias e 1 ano), com filtro de país e de jail no gráfico. Também os IPs mais bloqueados, os bloqueios por país e por jail, e os últimos eventos.
 - **Roteadores:** cadastrar, editar, testar a conexão e excluir MikroTiks. Todos recebem os mesmos bloqueios.
 - **Ataques web:** detecções nos logs do nginx, regras, sugestões da triagem por IA, logs acompanhados, IPs bloqueados por ataque web (com o botão **Liberar**), os IPs com mais detecções e as últimas detecções, com filtros por período, regra, servidor e texto. Veja [Ataques web](#ataques-web-logs-do-nginx).
@@ -414,7 +415,7 @@ Bloqueia IPs ou redes que o fail2ban não pegou, em todos os MikroTiks, em ~2 s.
 
 ### Whitelist
 
-São IPs e redes que o agente **nunca** bloqueia, nem pelo fail2ban nem pela blacklist.
+São IPs e redes que o agente **nunca** bloqueia: nem pelo fail2ban, nem pela blacklist, nem pelas regras de ataque web ou pelo honeypot. O cadastro fica na **visão geral** e também em **Configurações**. Incluir e remover exige papel de administrador.
 - **Ao incluir:** o painel avisa quais entradas da blacklist deixam de valer.
 - **Ao remover:** se a entrada contém o seu próprio IP, o painel pede uma confirmação extra.
 - **Recusas:** redes maiores que /8 (IPv4) são recusadas, porque fariam o agente parar de bloquear boa parte da internet.

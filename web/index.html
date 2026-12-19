@@ -78,13 +78,6 @@
           <option value="hold">retido no MikroTik</option>
           <option value="http">ataque web (HTTP)</option>
         </select>
-        <select id="entries-sort">
-          <option value="ip">ordenar por IP</option>
-          <option value="blocks">mais bloqueados</option>
-          <option value="recent">bloqueio mais recente</option>
-          <option value="country">país</option>
-          <option value="provider">provedor</option>
-        </select>
         <label class="check-inline"><input type="checkbox" id="entries-diff"> só divergências</label>
         <span class="muted small" id="entries-info"></span>
         <span class="spacer"></span>
@@ -124,7 +117,13 @@
         </div>
         <div class="card">
           <h2>fail2ban <span class="muted small">(jails)</span></h2><div id="f2b-box"></div>
-          <h2 class="mt">Whitelist <span class="muted small">(nunca bloqueados)</span></h2><div id="wl-box"></div>
+          <h2 class="mt">Whitelist <span class="muted small">(o agente nunca bloqueia estes IPs/redes)</span></h2>
+          <form class="bl-form wl-form" autocomplete="off" data-role="admin">
+            <input name="entry" class="mono" placeholder="IP ou rede (ex.: 200.200.200.10)" spellcheck="false" required>
+            <input name="comment" placeholder="descrição (ex.: escritório)" maxlength="100">
+            <button class="btn primary" type="submit">Incluir</button>
+          </form>
+          <div id="wl-box"></div>
         </div>
       </div>
     </section>
@@ -351,7 +350,7 @@
         <div>
           <div class="card">
             <h2>Whitelist <span class="muted small">(o agente nunca bloqueia estes IPs/redes)</span></h2>
-            <form id="wl-form" class="bl-form" autocomplete="off">
+            <form id="wl-form" class="bl-form wl-form" autocomplete="off">
               <input name="entry" class="mono" placeholder="IP ou rede (ex.: 200.200.200.10)" spellcheck="false" required>
               <input name="comment" placeholder="descrição (ex.: escritório)" maxlength="100">
               <button class="btn primary" type="submit">Incluir</button>

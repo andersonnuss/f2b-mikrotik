@@ -152,6 +152,9 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
 .table { width: 100%; border-collapse: collapse; }
 .table th, .table td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.table th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+.table th.sortable:hover { color: var(--text); }
+.table th.sorted { color: var(--text); }
 .table th { font-size: 12px; color: var(--muted); font-weight: 600; background: var(--surface-2); position: sticky; top: 0; }
 .table tr:last-child td { border-bottom: 0; }
 .table td.center, .table th.center { text-align: center; }

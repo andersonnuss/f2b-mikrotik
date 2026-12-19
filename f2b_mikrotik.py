@@ -60,7 +60,7 @@ import f2b_http
 import f2b_sources
 import f2b_store
 
-__version__ = "2.11.0"
+__version__ = "2.12.0"
 
 log = logging.getLogger("f2b-mikrotik")
 

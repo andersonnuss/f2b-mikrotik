@@ -212,8 +212,9 @@ function renderOverview() {
           ${it.ignored ? `<span class="pill warn" title="o agente ignora esta entrada">ignorado: ${esc(it.ignored)}</span>` : ""}
           ${can("operador") ? `<button type="button" class="btn small" data-act="bl-del" data-entry="${esc(it.entry)}">Remover</button>` : ""}
         </div>`).join("")}</div>` : '<p class="muted small">vazia</p>');
-  $("#wl-box").innerHTML = o.whitelist.length
-    ? `<div class="chips">${o.whitelist.map(chip).join("")}</div>` : '<span class="muted">vazia</span>';
+  $("#wl-box").innerHTML = wlList(o.whitelist_items || [])
+    + (Object.keys(o.own_ips || {}).length ? `<p class="muted small mt">Também protegidos automaticamente (IPs de saída da rede):
+      ${Object.entries(o.own_ips).map(([ip, origins]) => `<span class="mono" title="${esc(origins.join(", "))}">${esc(ip)}</span>`).join(", ")}</p>` : "");
 
   // filtro de origem: uma opcao por fonte externa
   const sel = $("#entries-source");
@@ -326,9 +327,50 @@ document.addEventListener("click", (ev) => {
   window.scrollTo({ top: 0, behavior: "smooth" });
 });
 
+function wlList(items) {
+  return items.length ? `<div class="bl-list">${items.map((w) => `
+    <div class="bl-item">
+      <button type="button" class="link mono" data-check="${esc(w.entry)}">${esc(w.entry)}</button>
+      <span class="muted small bl-comment" title="${esc(w.comment)}">${esc(w.comment)}
+        <span class="nowrap">· ${esc(w.created_by || "?")} em ${fmtTs(w.created_at)}</span></span>
+      ${can("admin") ? `<button type="button" class="btn small" data-wl-del="${esc(w.entry)}">Remover</button>` : ""}
+    </div>`).join("")}</div>` : '<p class="muted small">vazia: o agente pode bloquear qualquer IP</p>';
+}
+
 // ---------------------------------------------------------------------------
 // tabela de bloqueios
 // ---------------------------------------------------------------------------
+// ordenacao pelos cabecalhos (clique alterna crescente/decrescente); padrao: bloqueio mais recente primeiro
+const ENTRY_SORTS = {
+  ip: { label: "IP / rede", dir: 1, cmp: (a, b) => a._i - b._i },
+  country: { label: "país", dir: 1, cmp: (a, b) => countryName(a.country).localeCompare(countryName(b.country), "pt-BR") },
+  provider: { label: "provedor", dir: 1, cmp: (a, b) => (!a.as_name - !b.as_name) || (a.as_name || "").localeCompare(b.as_name || "", "pt-BR") },
+  blocks: { label: "bloqueios", dir: -1, cmp: (a, b) => (a.blocks || 0) - (b.blocks || 0) },
+  recent: { label: "bloqueado em", dir: -1, cmp: (a, b) => (a.last_block || 0) - (b.last_block || 0) },
+  origin: { label: "origem", dir: 1, cmp: (a, b) => a.sources.join(" ").localeCompare(b.sources.join(" "), "pt-BR") },
+  blacklist: { label: "blacklist", dir: -1, cmp: (a, b) => a.blacklist - b.blacklist },
+};
+let entrySort = (() => {
+  try {
+    const s = JSON.parse(localStorage.getItem("f2b.entrySort"));
+    if (s && ENTRY_SORTS[s.key] && (s.dir === 1 || s.dir === -1)) return s;
+  } catch (e) { /* padrao */ }
+  return { key: "recent", dir: -1 };
+})();
+function sortTh(key, cls = "", title = "") {
+  const on = entrySort.key === key;
+  return `<th class="sortable${on ? " sorted" : ""}${cls ? ` ${cls}` : ""}" data-sort="${key}"${title ? ` title="${esc(title)}"` : ""}
+    aria-sort="${on ? (entrySort.dir > 0 ? "ascending" : "descending") : "none"}">${ENTRY_SORTS[key].label}${on ? (entrySort.dir > 0 ? " ▲" : " ▼") : ""}</th>`;
+}
+$("#entries-table").addEventListener("click", (ev) => {
+  const th = ev.target.closest("th[data-sort]");
+  if (!th) return;
+  const key = th.dataset.sort;
+  entrySort = entrySort.key === key ? { key, dir: -entrySort.dir } : { key, dir: ENTRY_SORTS[key].dir };
+  localStorage.setItem("f2b.entrySort", JSON.stringify(entrySort));
+  renderEntries();
+});
+
 function renderEntries() {
   if (!overview) return;
   const routers = overview.routers;
@@ -353,19 +395,16 @@ function renderEntries() {
   });
 
   lastRows = rows;
-  const sort = $("#entries-sort").value;
-  if (sort === "blocks") rows.sort((a, b) => b.blocks - a.blocks || (b.last_block || 0) - (a.last_block || 0));
-  if (sort === "recent") rows.sort((a, b) => (b.last_block || 0) - (a.last_block || 0));
-  if (sort === "country") rows.sort((a, b) => countryName(a.country).localeCompare(countryName(b.country), "pt-BR") || b.blocks - a.blocks);
-  // sem provedor conhecido vai para o fim
-  if (sort === "provider") rows.sort((a, b) => (!a.as_name - !b.as_name)
-    || a.as_name.localeCompare(b.as_name, "pt-BR") || b.blocks - a.blocks);
+  overview.entries.forEach((e, i) => { e._i = i; }); // ordem do servidor = ordem natural dos IPs
+  const { cmp } = ENTRY_SORTS[entrySort.key];
+  // empate: o bloqueio mais recente primeiro, depois o IP
+  rows.sort((a, b) => entrySort.dir * cmp(a, b) || (b.last_block || 0) - (a.last_block || 0) || a._i - b._i);
   // a coluna so aparece com o ipinfo ligado (ou com dados dele ainda no cache)
   const showProvider = overview.meta.geo_provider === "ipinfo" || overview.entries.some((e) => e.as_name || e.asn);
 
   $("#count-entries").textContent = overview.entries.length;
   $("#entries-info").textContent = `${rows.length} de ${overview.entries.length}`;
-  const head = `<thead><tr><th>IP / rede</th><th>país</th>${showProvider ? "<th>provedor</th>" : ""}<th class="num" title="quantas vezes foi bloqueado (histórico)">bloqueios</th><th title="data e hora do último bloqueio (histórico)">bloqueado em</th><th>fail2ban</th><th>blacklist</th>
+  const head = `<thead><tr>${sortTh("ip")}${sortTh("country")}${showProvider ? sortTh("provider") : ""}${sortTh("blocks", "num", "quantas vezes foi bloqueado (histórico)")}${sortTh("recent", "", "data e hora do último bloqueio (fail2ban, blacklist ou ataque web)")}${sortTh("origin", "", "jail do fail2ban, retenção ou regra de ataque web (http:)")}${sortTh("blacklist")}
     ${routers.map((r) => `<th class="center">${esc(r.name)}</th>`).join("")}<th></th></tr></thead>`;
   const body = rows.length ? rows.slice(0, 3000).map((e) => `<tr>
       <td><button type="button" class="link mono" data-check="${esc(e.key)}">${esc(e.key)}</button>
@@ -506,7 +545,7 @@ $("#bl-form").addEventListener("submit", async (ev) => {
     toast(e.message, "bad");
   }
 });
-["#entries-filter", "#entries-source", "#entries-diff", "#entries-sort"].forEach((s) => $(s).addEventListener("input", renderEntries));
+["#entries-filter", "#entries-source", "#entries-diff"].forEach((s) => $(s).addEventListener("input", renderEntries));
 
 // ---------------------------------------------------------------------------
 // exportacao da tabela de bloqueios (o que esta filtrado na tela)
@@ -1524,13 +1563,7 @@ function renderSettings() {
     ["log do fail2ban", ro.fail2ban_log], ["banco de configuração", ro.config_db], ["histórico de eventos", ro.events_db],
     ["comando do nginx", ro.nginx], ["claude CLI", ro.claude], ["IA roda como", ro.ai_run_as], ["chave da IA", ro.ai_key],
   ].map(([k, val]) => `<dt>${esc(k)}</dt><dd class="mono small">${esc(val || "—")}</dd>`).join("");
-  $("#wl-admin").innerHTML = settingsData.whitelist.length ? `<div class="bl-list">${settingsData.whitelist.map((w) => `
-    <div class="bl-item">
-      <span class="mono">${esc(w.entry)}</span>
-      <span class="muted small bl-comment" title="${esc(w.comment)}">${esc(w.comment)}
-        <span class="nowrap">· ${esc(w.created_by || "?")} em ${fmtTs(w.created_at)}</span></span>
-      <button type="button" class="btn small" data-wl-del="${esc(w.entry)}">Remover</button>
-    </div>`).join("")}</div>` : '<p class="muted small">vazia: o agente pode bloquear qualquer IP</p>';
+  $("#wl-admin").innerHTML = wlList(settingsData.whitelist);
   const own = (settingsData.own_ips || {}).ips || {};
   $("#own-ips").innerHTML = Object.keys(own).length
     ? `<div class="bl-list">${Object.entries(own).map(([ip, origins]) => `<div class="bl-item"><span class="mono">${esc(ip)}</span>
@@ -1838,7 +1871,7 @@ $("#httplogs-run").addEventListener("click", async (ev) => {
   }
 });
 
-$("#wl-form").addEventListener("submit", async (ev) => {
+$$(".wl-form").forEach((form) => form.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const fe = ev.target.elements;
   try {
@@ -1849,14 +1882,14 @@ $("#wl-form").addEventListener("submit", async (ev) => {
       ? `${r.entry} incluído na whitelist. Deixam de ser bloqueados: ${r.blacklist_ignored.join(", ")}.`
       : `${r.entry} incluído na whitelist. O agente o libera nos MikroTiks se estiver bloqueado.`,
     r.blacklist_ignored.length ? "warn" : "ok");
-    loadSettings();
+    if (settingsData) loadSettings();
     refreshSoon();
   } catch (e) {
     toast(e.message, "bad");
   }
-});
+}));
 
-$("#wl-admin").addEventListener("click", async (ev) => {
+document.addEventListener("click", async (ev) => {
   const btn = ev.target.closest("[data-wl-del]");
   if (!btn) return;
   const entry = btn.dataset.wlDel;
@@ -1876,7 +1909,7 @@ $("#wl-admin").addEventListener("click", async (ev) => {
     }
   }
   toast(`${entry} removido da whitelist.`);
-  loadSettings();
+  if (settingsData) loadSettings();
   refreshSoon();
 });
 

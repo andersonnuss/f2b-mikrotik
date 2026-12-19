@@ -487,7 +487,10 @@ class Panel:
                     "hold": {"release_at": hold["release_at"], "cycles": hold["cycles"], "jails": hold["jails"]}
                     if hold else None, "note": "",
                     "whitelisted": entry is not None and a._whitelisted(entry), "routers": {},
-                    "blocks": counts.get(key, (0, None))[0], "last_block": counts.get(key, (0, None))[1],
+                    "blocks": counts.get(key, (0, None))[0],
+                    # ultimo bloqueio: historico de eventos ou, se mais recente, o bloqueio por ataque web
+                    "last_block": max(counts.get(key, (0, None))[1] or 0,
+                                      (web["last_at"] or web["created_at"] or 0) if web else 0) or None,
                     "country": geo.get("cc"), "asn": geo.get("asn", ""), "as_name": geo.get("as_name", "")}
             if jails and key not in desired:
                 cover = next((n for n in bl_networks if entry is not None and entry.version == n.version
@@ -531,6 +534,8 @@ class Panel:
         return {"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "version": core.__version__,
                 "list_name": a.list_name, "families": a.families, "fail2ban": f2b, "blacklist": bl,
                 "whitelist": [str(n) for n in a.whitelist], "desired_count": len(desired),
+                "whitelist_items": self.store.whitelist(),
+                "own_ips": (self.store.get_meta_json("own_ips", {}) or {}).get("ips", {}),
                 "holds_count": len(holds), "router_hold": a.settings["router_hold"],
                 "routers": routers, "entries": entries, "agent_service": service_state("f2b-mikrotik"),
                 "alerts": self.health_alerts(), "meta": self.meta(),
