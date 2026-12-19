@@ -82,6 +82,7 @@ SETTINGS = {
     "honeypot_block_time": ("duration", "7d", None, None, "bloqueio de quem conecta no honeypot (ex.: 7d)"),
 }
 HEALTH_WINDOW = 86400  # falhas recentes guardadas por roteador/fonte (para o alerta de instabilidade)
+SENSOR_USER = "f2bhp"  # usuario do honeypot remoto (f2b_sensor.SENSOR_USER)
 SOURCE_KINDS = ("ssh", "http", "honeypot")  # fail2ban remoto; log do nginx (f2b_http.py); sensor (f2b_sensor.py)
 LOG_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,250}$")
 SOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,30}$")  # vai no nome da jail: "sshd@web01"
@@ -296,6 +297,9 @@ class ConfigStore:
             except sqlite3.OperationalError:
                 pass
         self.db.execute("CREATE INDEX IF NOT EXISTS honeypot_hits_sensor ON honeypot_hits (sensor, ts)")
+        # 2.13.1: o honeypot remoto e lido sempre pelo usuario criado na instalacao
+        self.db.execute("UPDATE sources SET username = ? WHERE kind = 'honeypot' AND username != ?",
+                        (SENSOR_USER, SENSOR_USER))
 
     # -- infraestrutura -------------------------------------------------------------
     def query(self, sql, args=()):
@@ -592,7 +596,9 @@ class ConfigStore:
         host = field("host")
         if not host or host.startswith("-") or not HOST_RE.match(host):
             raise StoreError("host invalido")
-        username = field("username", {"http": "f2blog", "honeypot": "f2bhp"}.get(kind, "root"))
+        username = field("username", {"http": "f2blog"}.get(kind, "root"))
+        if kind == "honeypot":
+            username = SENSOR_USER  # a instalacao cria este usuario e grava a chave so nele
         if not SSH_USER_RE.match(username):
             raise StoreError("usuario SSH invalido")
         default_path = {"http": "/var/log/nginx/access.log", "honeypot": "/var/log/f2b-honeypot/hits.jsonl"}

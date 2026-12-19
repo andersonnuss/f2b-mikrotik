@@ -62,7 +62,7 @@ import f2b_sensor
 import f2b_sources
 import f2b_store
 
-__version__ = "2.13"
+__version__ = "2.13.1"
 SENSOR_SEEN = 3000  # conexoes lembradas por sensor (o tail rele no maximo 1000 ao reconectar)
 
 log = logging.getLogger("f2b-mikrotik")

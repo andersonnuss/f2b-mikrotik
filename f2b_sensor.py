@@ -152,6 +152,8 @@ def install(ssh, source, admin_user, password, honeypot_code, admin_port=None):
     if not public_key:
         return {"ok": False, "error": "a chave do agente nao foi gerada"}
     script = install_script(source, public_key, honeypot_code)
+    if source.get("username") != SENSOR_USER:
+        return {"ok": False, "error": "o usuario de leitura da fonte deve ser %s" % SENSOR_USER}
     login = dict(source, username=admin_user, port=int(admin_port or source["port"]))
     fd, askpass = tempfile.mkstemp(prefix="askpass-", suffix=".sh", dir=ssh.dir)
     try:

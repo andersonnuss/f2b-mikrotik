@@ -287,8 +287,8 @@ O comando encerra o bloqueio por ataque web, honeypot ou retenção. Com o servi
 Um servidor em outro lugar (por exemplo, um VPS em São Francisco) também pode ser isca. Nele roda só o honeypot, em **modo sensor**: um serviço pequeno, sem banco e sem acesso aos MikroTiks, que grava cada conexão como uma linha JSON em `/var/log/f2b-honeypot/hits.jsonl`. O agente central lê esse arquivo por SSH em tempo real (`tail -F`, como os logs do nginx) e **decide aqui**: whitelist, IPs de saída da rede, modo (bloquear ou só registrar) e tempo de bloqueio são os mesmos do honeypot local. Só a central bloqueia.
 
 **Instalação pelo painel (senha de uso único):**
-1. Em **Fontes → Cadastrar fonte**, escolha **honeypot remoto**, dê um nome (ex.: `sf`), o IP do servidor e a porta do honeypot (padrão 8888, de 1024 a 65535).
-2. Ao salvar, o painel pede o usuário e a senha de um administrador do servidor: o root, ou um usuário com sudo (a mesma senha vale para o sudo). O painel entra **uma única vez**, por SSH com senha, e:
+1. Em **Fontes → Cadastrar fonte**, escolha **honeypot remoto**, dê um nome (ex.: `sf`), o IP do servidor e a porta do honeypot (padrão 8888, de 1024 a 65535). Não há usuário SSH a informar: o agente lê o sensor sempre com o usuário `f2bhp`, criado pela instalação.
+2. Ao salvar, o painel pede o usuário e a senha de um administrador do servidor: o root, ou um usuário com sudo, como o `kali` quando o root não entra direto (a mesma senha vale para o sudo). O painel entra **uma única vez**, por SSH com senha, e:
    - instala o `f2b_honeypot.py` em `/opt/f2b-honeypot` e o serviço `f2b-honeypot` (systemd, usuário `f2bhp`, sem privilégios);
    - cria o usuário `f2bhp` e grava em `~f2bhp/.ssh/authorized_keys` a chave do agente **presa ao comando** `tail -n 1000 -F` do arquivo do sensor (mesmo que a chave vaze, ela só lê esse arquivo);
    - libera a porta no `ufw`, se ele estiver ativo;
