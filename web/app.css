@@ -159,6 +159,20 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 .table tr:last-child td { border-bottom: 0; }
 .table td.center, .table th.center { text-align: center; }
 .table .actions { display: flex; gap: 6px; justify-content: flex-end; }
+/* tabela de bloqueios: compacta, uma linha por IP, sem rolagem horizontal em telas comuns */
+.table.compact { font-size: 13px; }
+.table.compact th, .table.compact td { padding: 5px 8px; vertical-align: middle; white-space: nowrap; }
+.table.compact th { font-size: 11.5px; }
+.table.compact .pill { padding: 1px 7px; font-size: 11.5px; }
+.table.compact .st { padding: 0 6px; font-size: 11.5px; }
+.table.compact .btn.small { padding: 2px 7px; font-size: 11.5px; }
+.table.compact .actions { gap: 4px; }
+.table.compact .provider { max-width: 150px; }
+.table.compact .country { max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+.table.compact .origin { white-space: normal; min-width: 90px; max-width: 220px; }
+.table.compact .origin .pill { margin: 1px 0; }
+.table.compact .ipcell .muted { font-size: 11px; white-space: normal; max-width: 200px; }
+.table.compact th.router { max-width: 70px; overflow: hidden; text-overflow: ellipsis; }
 .link { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; cursor: pointer; }
 .link.mono { font-family: var(--mono); }
 .legend { margin-top: 10px; }

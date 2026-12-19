@@ -37,7 +37,7 @@ async function api(path, opts = {}) {
 }
 
 const STATE_VIEW = {
-  "agente": ["st-ok", "bloqueado"],
+  "agente": ["st-ok", "✓"],
   "manual": ["st-info", "manual"],
   "faltando": ["st-bad", "faltando"],
   "a remover": ["st-warn", "a remover"],
@@ -45,9 +45,12 @@ const STATE_VIEW = {
   "?": ["st-muted", "?"],
   "": ["st-muted", "—"],
 };
+const STATE_TITLE = { agente: "bloqueado pelo agente", manual: "entrada criada fora do agente",
+  faltando: "deveria estar bloqueado e não está", "a remover": "já liberado, aguardando o agente",
+  desativado: "entrada desativada no roteador", "?": "roteador fora do ar ou desabilitado", "": "não está no roteador" };
 const stateBadge = (s) => {
   const [cls, label] = STATE_VIEW[s] || ["st-muted", s];
-  return `<span class="st ${cls}">${esc(label)}</span>`;
+  return `<span class="st ${cls}" title="${esc(STATE_TITLE[s] || s)}">${esc(label)}</span>`;
 };
 
 const STATUS_VIEW = { online: "ok", offline: "bad", desabilitado: "warn" };
@@ -405,20 +408,20 @@ function renderEntries() {
   $("#count-entries").textContent = overview.entries.length;
   $("#entries-info").textContent = `${rows.length} de ${overview.entries.length}`;
   const head = `<thead><tr>${sortTh("ip")}${sortTh("country")}${showProvider ? sortTh("provider") : ""}${sortTh("blocks", "num", "quantas vezes foi bloqueado (histórico)")}${sortTh("recent", "", "data e hora do último bloqueio (fail2ban, blacklist ou ataque web)")}${sortTh("origin", "", "jail do fail2ban, retenção ou regra de ataque web (http:)")}${sortTh("blacklist")}
-    ${routers.map((r) => `<th class="center">${esc(r.name)}</th>`).join("")}<th></th></tr></thead>`;
+    ${routers.map((r) => `<th class="center router" title="${esc(r.name)}">${esc(r.name)}</th>`).join("")}<th></th></tr></thead>`;
   const body = rows.length ? rows.slice(0, 3000).map((e) => `<tr>
-      <td><button type="button" class="link mono" data-check="${esc(e.key)}">${esc(e.key)}</button>
-        ${e.note ? `<div class="muted small">${esc(e.note)}</div>` : ""}
-        ${!e.sources.length ? '<div class="muted small">só no roteador</div>' : ""}</td>
-      <td class="nowrap">${countryLabel(e.country)}</td>
-      ${showProvider ? `<td class="provider small" title="${esc([e.asn, e.as_name].filter(Boolean).join(" "))}">${e.as_name
+      <td class="ipcell"><button type="button" class="link mono" data-check="${esc(e.key)}">${esc(e.key)}</button>
+        ${e.note ? `<div class="muted" title="${esc(e.note)}">${esc(e.note)}</div>` : ""}
+        ${!e.sources.length ? '<div class="muted">só no roteador</div>' : ""}</td>
+      <td class="country" title="${esc(countryName(e.country) || "")}">${countryLabel(e.country)}</td>
+      ${showProvider ? `<td class="provider" title="${esc([e.asn, e.as_name].filter(Boolean).join(" "))}">${e.as_name
         ? esc(e.as_name) : (e.asn ? esc(e.asn) : '<span class="muted">—</span>')}</td>` : ""}
-      <td class="num" title="${e.last_block ? `último bloqueio: ${fmtTs(e.last_block)}` : "sem registro no histórico"}">${e.blocks || '<span class="muted">0</span>'}</td>
-      <td class="nowrap small">${e.last_block ? fmtDateTime(e.last_block) : '<span class="muted" title="sem registro no histórico">—</span>'}</td>
-      <td>${e.jails.map((j) => `<span class="pill">${esc(j)}</span>`).join(" ")}
-        ${e.hold ? `<span class="pill warn" title="o fail2ban já liberou; o MikroTik mantém o bloqueio (reincidência ${e.hold.cycles}, jail ${esc(e.hold.jails)})">retido até ${fmtTs(e.hold.release_at)}</span>` : ""}
-        ${e.http ? `<span class="pill bad" title="ataque web detectado em ${esc(e.http.server)} (reincidência ${e.http.cycles})">http:${esc(e.http.rule)} até ${fmtTs(e.http.release_at)}</span>` : ""}</td>
-      <td>${e.blacklist ? '<span class="pill info">sim</span>' : ""}</td>
+      <td class="num" title="${e.last_block ? `último bloqueio: ${fmtDateTime(e.last_block)}` : "sem registro no histórico"}">${e.blocks || '<span class="muted">0</span>'}</td>
+      <td title="${e.last_block ? fmtDateTime(e.last_block) : "sem registro no histórico"}">${e.last_block ? fmtTs(e.last_block) : '<span class="muted">—</span>'}</td>
+      <td class="origin">${e.jails.map((j) => `<span class="pill">${esc(j)}</span>`).join(" ")}
+        ${e.hold ? `<span class="pill warn" title="o fail2ban já liberou; o MikroTik mantém o bloqueio até ${fmtDateTime(e.hold.release_at)} (reincidência ${e.hold.cycles}, jail ${esc(e.hold.jails)})">retido</span>` : ""}
+        ${e.http ? `<span class="pill bad" title="ataque web detectado em ${esc(e.http.server)}; bloqueado até ${fmtDateTime(e.http.release_at)} (reincidência ${e.http.cycles})">${e.http.rule === "honeypot" ? "honeypot" : `http:${esc(e.http.rule)}`}</span>` : ""}</td>
+      <td class="center">${e.blacklist ? '<span class="st st-info" title="está na blacklist">✓</span>' : ""}</td>
       ${routers.map((r) => `<td class="center">${stateBadge(e.routers[r.id])}</td>`).join("")}
       <td><div class="actions">${rowActions(e)}</div></td>
     </tr>`).join("")
@@ -429,11 +432,11 @@ function renderEntries() {
 function rowActions(e) {
   if (!can("operador")) return "";
   const out = [];
-  if (e.jails.length) out.push(`<button type="button" class="btn small" data-act="unban" data-ip="${esc(e.key)}">Desbanir</button>`);
-  else if (e.hold) out.push(`<button type="button" class="btn small" data-act="release" data-ip="${esc(e.key)}">Liberar no MikroTik</button>`);
-  if (e.http) out.push(`<button type="button" class="btn small" data-act="http-release" data-ip="${esc(e.key)}">Liberar ataque web</button>`);
-  if (e.blacklist) out.push(`<button type="button" class="btn small" data-act="bl-del" data-entry="${esc(e.key)}">Tirar da blacklist</button>`);
-  else if (!e.whitelisted) out.push(`<button type="button" class="btn small" data-act="bl-add" data-entry="${esc(e.key)}">+ Blacklist</button>`);
+  if (e.jails.length) out.push(`<button type="button" class="btn small" data-act="unban" data-ip="${esc(e.key)}" title="desbanir no fail2ban">Desbanir</button>`);
+  else if (e.hold) out.push(`<button type="button" class="btn small" data-act="release" data-ip="${esc(e.key)}" title="liberar a retenção no MikroTik">Liberar</button>`);
+  if (e.http) out.push(`<button type="button" class="btn small" data-act="http-release" data-ip="${esc(e.key)}" title="liberar o bloqueio por ataque web / honeypot">Liberar${e.jails.length || e.hold ? " web" : ""}</button>`);
+  if (e.blacklist) out.push(`<button type="button" class="btn small" data-act="bl-del" data-entry="${esc(e.key)}" title="tirar da blacklist">− BL</button>`);
+  else if (!e.whitelisted) out.push(`<button type="button" class="btn small" data-act="bl-add" data-entry="${esc(e.key)}" title="incluir na blacklist">+ BL</button>`);
   return out.join("");
 }
 
