@@ -1195,6 +1195,8 @@ class Panel:
             password = None  # noqa: F841 - nao guarda a senha
         self.store.audit(who, "fonte.sensor_instalado" if res["ok"] else "fonte.sensor_falhou", src["name"],
                          {"host": src["host"], "usuario": admin_user, "porta_honeypot": src["listen_port"],
+                          **({"portas_com_falha": [x["port"] for x in res["ports_failed"]]}
+                             if res["ok"] and res.get("ports_failed") else {}),
                           **({} if res["ok"] else {"erro": res["error"][:200]})}, ip)
         res["host_keys"] = self.agent.ssh.host_fingerprints(src["host"], src["port"])
         if res["ok"]:

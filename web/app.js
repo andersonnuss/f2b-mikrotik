@@ -1351,9 +1351,11 @@ sensorForm.addEventListener("submit", async (ev) => {
   try {
     const r = await api(`/api/sources/${sensorSource.id}/install`, { method: "POST", body });
     const keys = r.host_keys && r.host_keys.length ? ` Chave do servidor gravada: ${r.host_keys.map(([fp]) => fp).join(", ")}.` : "";
-    $("#sensor-result").innerHTML = r.ok
-      ? `<div class="alert ok">Sensor instalado e rodando${r.ufw ? " (porta liberada no ufw)" : ""}. A senha foi descartada; o agente passa a ler o sensor pela chave em alguns segundos.${esc(keys)}</div>`
-      : `<div class="alert">Falhou: ${esc(r.error)}</div>`;
+    const failed = r.ports_failed || [];
+    const okPorts = (r.ports_ok || []).length ? ` Ouvindo na(s) porta(s) ${r.ports_ok.join(", ")}.` : "";
+    $("#sensor-result").innerHTML = !r.ok ? `<div class="alert">Falhou: ${esc(r.error)}</div>`
+      : `<div class="alert ok">Sensor instalado e rodando${r.ufw ? " (portas liberadas no ufw)" : ""}.${esc(okPorts)} A senha foi descartada; o agente passa a ler o sensor pela chave em alguns segundos.${esc(keys)}</div>`
+        + (failed.length ? `<div class="alert warn">Não abriram no servidor: ${failed.map((x) => `<strong>porta ${x.port}</strong> (${esc(x.error)})`).join("; ")}. As outras portas funcionam. Normalmente a porta já é usada por outro serviço do servidor: troque-a em Editar e use Instalar de novo.</div>` : "");
     if (r.ok) { btn.textContent = "Instalado"; loadSources(); } else btn.disabled = false;
   } catch (e) {
     $("#sensor-result").innerHTML = `<div class="alert">${esc(e.message)}</div>`;

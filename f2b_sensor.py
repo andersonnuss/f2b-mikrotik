@@ -69,6 +69,60 @@ def parse_line(line):
     return out
 
 
+def parse_status(line):
+    """Linha de estado de uma porta gravada pelo sensor -> {ts, port, ok, error} ou None."""
+    if '"status"' not in line or len(line) > MAX_LINE:
+        return None
+    try:
+        data = json.loads(line)
+        if not isinstance(data, dict) or data.get("type") != "status":
+            return None
+        port, ts = int(data.get("port") or 0), int(data.get("ts") or 0)
+    except (ValueError, TypeError):
+        return None
+    if not 0 < port <= 65535 or ts <= 0:
+        return None
+    error = "" if data.get("ok") else (str(data.get("error") or "nao abriu")[:300])
+    return {"ts": ts, "port": port, "ok": not error, "error": error}
+
+
+# confere, depois de reiniciar o servico, o estado que o sensor gravou para cada porta
+# (python3 ja e requisito; compativel com python 3.5)
+PORT_CHECK = r"""
+import json, sys, time
+log, since, ports = sys.argv[1], int(sys.argv[2]), [int(p) for p in sys.argv[3:]]
+state = {}
+end = time.time() + 10
+while time.time() < end:
+    try:
+        with open(log, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 262144))
+            lines = fh.read().decode("ascii", "replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        if '"status"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") == "status" and int(d.get("ts") or 0) >= since and d.get("port") in ports:
+            state[d["port"]] = "" if d.get("ok") else (d.get("error") or "nao abriu")
+    if len(state) == len(ports):
+        break
+    time.sleep(1)
+for p in ports:
+    if p not in state:
+        print("F2B-PORTA %d ? o sensor nao informou o estado desta porta" % p)
+    elif state[p]:
+        print("F2B-PORTA %d erro %s" % (p, state[p].replace("\n", " ")[:300]))
+    else:
+        print("F2B-PORTA %d ok" % p)
+"""
+
+
 # -- instalacao (senha de uso unico) -------------------------------------------------------
 UNIT = """[Unit]
 Description=f2b-mikrotik - honeypot (modo sensor)
@@ -130,11 +184,14 @@ def install_script(source, public_key, honeypot_code):
         "echo %s | base64 -d > /etc/systemd/system/f2b-honeypot.service" % unit64,
         "systemctl daemon-reload",
         "systemctl enable f2b-honeypot >/dev/null 2>&1",
+        "T0=$(date +%s)",
         "systemctl restart f2b-honeypot",
         "sleep 2",
         'if ! systemctl is-active --quiet f2b-honeypot; then',
         '  echo "F2B-ERRO: o servico f2b-honeypot nao subiu:"; journalctl -u f2b-honeypot -n 5 --no-pager -o cat; exit 4',
         "fi",
+        "echo %s | base64 -d > \"$DIR/check_ports.py\"" % base64.b64encode(PORT_CHECK.encode("ascii")).decode("ascii"),
+        'python3 "$DIR/check_ports.py" "$LOG" "$T0" $PORTS || true',
         'if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then',
         '  for P in $PORTS; do ufw allow "$P/tcp" >/dev/null; done && echo "F2B-UFW"',
         "fi",
@@ -189,7 +246,16 @@ def install(ssh, source, admin_user, password, honeypot_code, admin_port=None):
     err = (p.stderr or "").replace(password, "***")
     lines = [x.strip() for x in out.splitlines() if x.strip()]
     if any(x.startswith("F2B-OK") for x in lines):
-        return {"ok": True, "ufw": "F2B-UFW" in lines, "output": lines[-1]}
+        ports_ok, ports_failed = [], []
+        for x in lines:
+            m = re.match(r"^F2B-PORTA (\d+) (ok|erro|\?)\s*(.*)$", x)
+            if m:
+                if m.group(2) == "ok":
+                    ports_ok.append(int(m.group(1)))
+                else:
+                    ports_failed.append({"port": int(m.group(1)), "error": m.group(3)})
+        return {"ok": True, "ufw": "F2B-UFW" in lines, "output": lines[-1], "ports_ok": ports_ok,
+                "ports_failed": ports_failed}
     for i, x in enumerate(lines):
         if x.startswith("F2B-ERRO:"):
             extra = lines[i + 1:i + 6]  # ex.: as ultimas linhas do journal do servico

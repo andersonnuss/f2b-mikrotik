@@ -62,7 +62,7 @@ import f2b_sensor
 import f2b_sources
 import f2b_store
 
-__version__ = "2.14"
+__version__ = "2.14.1"
 SENSOR_SEEN = 3000  # conexoes lembradas por sensor (o tail rele no maximo 1000 ao reconectar)
 
 log = logging.getLogger("f2b-mikrotik")
@@ -600,6 +600,9 @@ class Agent:
         self._http_threads = {}
         self._sensor_seen = {}  # sensor -> (set, deque) das ultimas conexoes lidas: pula as repetidas ao reconectar
         self._sensor_lock = threading.Lock()
+        self._sensor_conn = {}  # id da fonte -> erro da leitura por SSH (None = conectado)
+        self._sensor_ports = {}  # id da fonte -> {porta: (ts, erro)} informado pelo proprio sensor
+        self._sensor_health = {}  # id da fonte -> ultimo problema gravado (so grava quando muda)
         self.reload(force=True)
 
     # -- configuracao do banco ------------------------------------------------------
@@ -1290,6 +1293,15 @@ class Agent:
     def on_sensor_line(self, src, line):
         """Uma linha do arquivo de um sensor remoto (lido por SSH). Ao reconectar o agente rele as
         ultimas linhas: as ja vistas (mesmo instante, IP, porta de origem e porta) sao puladas."""
+        status = f2b_sensor.parse_status(line)
+        if status is not None:
+            with self._sensor_lock:
+                ports = self._sensor_ports.setdefault(src["id"], {})
+                old = ports.get(status["port"])
+                if old is None or status["ts"] >= old[0]:  # ao reler o arquivo, vale a linha mais nova
+                    ports[status["port"]] = (status["ts"], status["error"])
+            self._sensor_report(src)
+            return
         hit = f2b_sensor.parse_line(line)
         if hit is None:
             return
@@ -1312,10 +1324,39 @@ class Agent:
             self.on_honeypot_hit(hit, sensor=name)
 
     def _sensor_state(self, src, error):
-        key = "sensor:" + src["id"]
-        self._health(key, "sensor", src["name"], error)
-        if error:
-            self._report_error(key, "falha ao ler o honeypot remoto [%s] %s: %s" % (src["name"], src["host"], error))
+        """Estado da leitura por SSH (chamado pela thread que le o sensor)."""
+        self._sensor_conn[src["id"]] = error
+        self._sensor_report(src, force=True)
+
+    def _sensor_port_problem(self, src):
+        """Portas configuradas na fonte que o sensor diz nao estar ouvindo. Sensor antigo (sem linhas de
+        estado) nao gera alerta; sensor novo sem estado de uma porta configurada precisa de Instalar."""
+        try:
+            want = f2b_honeypot.parse_ports(src["listen_port"])
+        except ValueError:
+            return None
+        with self._sensor_lock:
+            ports = dict(self._sensor_ports.get(src["id"], {}))
+        if not ports:
+            return None
+        bad = ["porta %d: %s" % (p, ports[p][1]) for p in want if p in ports and ports[p][1]]
+        missing = [str(p) for p in want if p not in ports]
+        if missing:
+            bad.append("o sensor nao ouve na(s) porta(s) %s (use Instalar para atualizar)" % ", ".join(missing))
+        return "; ".join(bad) or None
+
+    def _sensor_report(self, src, force=False):
+        key, sid = "sensor:" + src["id"], src["id"]
+        conn = self._sensor_conn.get(sid)
+        problem = conn or self._sensor_port_problem(src)
+        if not force and self._sensor_health.get(sid, "") == (problem or ""):
+            return  # nada mudou: nao conta falha repetida
+        self._sensor_health[sid] = problem or ""
+        self._health(key, "sensor", src["name"], problem)
+        if conn:
+            self._report_error(key, "falha ao ler o honeypot remoto [%s] %s: %s" % (src["name"], src["host"], conn))
+        elif problem:
+            self._report_error(key, "honeypot remoto [%s] %s: %s" % (src["name"], src["host"], problem))
         else:
             self._clear_error(key, "honeypot remoto [%s] conectado" % src["name"])
 

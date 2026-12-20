@@ -15,7 +15,10 @@ arquivo por SSH (fonte "honeypot remoto") e decide ali o que bloquear:
     python3 f2b_honeypot.py --sensor --port 8888,2323,3389 --log /var/log/f2b-honeypot/hits.jsonl
 
 Uma ou mais portas (separadas por virgula, ate MAX_PORTS): cada uma tem a sua thread, e uma porta
-que nao abre (ja usada por outro servico) nao derruba as outras.
+que nao abre (ja usada por outro servico) nao derruba as outras. O estado de cada porta tambem vai
+para o arquivo, como linha {"type": "status", "port": ..., "ok": ..., "error": ...}: ao abrir, ao
+falhar e a cada STATUS_EVERY segundos. A instalacao confere por ela quais portas abriram, e o agente
+central mostra na saude da fonte a porta que nao esta ouvindo.
 """
 
 import argparse
@@ -32,6 +35,7 @@ HONEYPOT_TIMEOUT = 3.0
 HONEYPOT_MAX_CONN = 64
 HTTP_RE = re.compile(rb"^([A-Z]{3,10}) (\S{1,2048}) HTTP/\d(?:\.\d)?\r?\n")
 MAX_PORTS = 20
+STATUS_EVERY = 600  # o sensor repete o estado das portas no arquivo (o agente rele so as ultimas linhas)
 PORTS_SPLIT = re.compile(r"[,;\s]+")
 
 
@@ -251,14 +255,24 @@ class SensorLog:
                 self.rate = {k: v for k, v in self.rate.items() if v[0] == now // 60}
             if count > SENSOR_RATE:
                 return False
-            try:
-                if os.path.getsize(self.path) > self.max_bytes:
-                    os.replace(self.path, self.path + ".1")
-            except OSError:
-                pass
-            with open(self.path, "a", encoding="ascii") as fh:
-                fh.write(line + "\n")
+            self._append(line)
         return True
+
+    def _append(self, line):
+        try:
+            if os.path.getsize(self.path) > self.max_bytes:
+                os.replace(self.path, self.path + ".1")
+        except OSError:
+            pass
+        with open(self.path, "a", encoding="ascii") as fh:
+            fh.write(line + "\n")
+
+    def status(self, port, error):
+        """Estado de uma porta (sem limite de taxa: so muda raramente)."""
+        line = json.dumps({"type": "status", "ts": int(time.time()), "port": port, "ok": not error,
+                           "error": (error or "")[:300]}, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+        with self.lock:
+            self._append(line)
 
 
 def sensor_main(argv=None):
@@ -281,18 +295,34 @@ def sensor_main(argv=None):
             print("%s %s:%s %s %s" % (info["ip"], info["port"], info["protocol"], info.get("method") or "",
                                       (info.get("path") or info.get("detail") or "")[:100]), flush=True)
 
+    states = {}  # porta -> erro ("" = ouvindo)
+
     def state_for(port):
         def on_state(error):
             print(("ERRO: %s" % error) if error else "ouvindo em %s:%d, gravando em %s" % (args.bind, port, args.log),
                   file=sys.stderr, flush=True)
+            if states.get(port) != (error or ""):  # a porta que falha tenta de novo a cada 30 s: grava so a mudanca
+                states[port] = error or ""
+                try:
+                    out.status(port, error)
+                except OSError as e:
+                    print("ERRO: nao foi possivel gravar em %s: %s" % (args.log, e), file=sys.stderr, flush=True)
         return on_state
 
     pots = [Honeypot(args.bind, port, on_hit, state_for(port)) for port in ports]
     for hp in pots:
         hp.start()
+    last = time.time()
     try:
         while any(hp.is_alive() for hp in pots):
             time.sleep(1)
+            if time.time() - last >= STATUS_EVERY:
+                last = time.time()
+                for port, error in sorted(states.items()):
+                    try:
+                        out.status(port, error)
+                    except OSError:
+                        pass
     except KeyboardInterrupt:
         for hp in pots:
             hp.stop()

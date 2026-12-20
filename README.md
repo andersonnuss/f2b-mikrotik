@@ -297,6 +297,14 @@ Um servidor em outro lugar (por exemplo, um VPS em São Francisco) também pode 
 
 Requisitos no servidor remoto: Linux com systemd e `python3`, e login por senha liberado no SSH durante a instalação (depois pode desligar). Libere as portas do honeypot também no firewall do provedor, se houver (o `ufw` do servidor é liberado pela instalação, porta a porta). Para **atualizar** o sensor depois de atualizar o f2b-mikrotik, use **Instalar** de novo na linha da fonte.
 
+**As portas do sensor ficam na fonte**, não em Configurações → Honeypot (essas valem só para o honeypot deste servidor). Para mudar, use **Editar** na linha da fonte e depois **Instalar**.
+
+**Conferência porta a porta:** o sensor grava no arquivo uma linha de estado por porta, ao abrir, ao falhar e a cada 10 minutos. A instalação lê essas linhas e mostra quais portas abriram e quais não. Uma porta já usada por outro serviço do servidor aparece com o erro, e as outras seguem funcionando. O agente também lê o estado e mostra na saúde da fonte (e no alerta do painel):
+- a porta que não está ouvindo;
+- a porta cadastrada na fonte em que o sensor não ouve, porque falta clicar em **Instalar**.
+
+Sensores instalados antes da 2.14.1 não gravam essas linhas e não geram esse alerta: use **Instalar** para atualizar.
+
 **Sem senha (manual):** como root no servidor remoto, copie o `f2b_honeypot.py` para `/opt/f2b-honeypot/` e:
 ```bash
 useradd --system --create-home --home-dir /var/lib/f2b-honeypot --shell /bin/sh f2bhp && usermod -p '*' f2bhp
