@@ -63,7 +63,7 @@ import f2b_sensor
 import f2b_sources
 import f2b_store
 
-__version__ = "2.15"
+__version__ = "2.15.1"
 EGRESS_POLL = 15  # leitura do log dos MikroTiks (trafego de saida para IPs bloqueados)
 EGRESS_RULES_EVERY = 300  # confere as regras de log nos roteadores
 SENSOR_SEEN = 3000  # conexoes lembradas por sensor (o tail rele no maximo 1000 ao reconectar)

@@ -246,7 +246,7 @@ function alertText(a) {
     ia: "Triagem por IA", honeypot: "Honeypot", saida: `Registro de saída no MikroTik ${a.name}` }[a.kind]
     || "fail2ban deste servidor";
   if (a.kind === "saida-hits") {
-    return ["Tráfego de saída para IP bloqueado", `${a.hits} conexão(ões) de ${a.sources} origem(ns) para ${a.targets} IP(s) bloqueado(s) nas últimas 24 h · última ${fmtTs(a.last)} · veja Ataques web → Tráfego de saída`];
+    return ["Tráfego de saída para IP bloqueado", `${a.hits} conexão(ões) de ${a.sources} origem(ns) para ${a.targets} IP(s) bloqueado(s) nas últimas 24 h · última ${fmtTs(a.last)} · clique para ver os detalhes`];
   }
   if (a.stale) return [`${what}: lista expirada`, `sem resposta desde ${fmtTs(a.last_ok)}; os IPs dela deixaram de valer`];
   if (a.level === "bad") {
@@ -259,11 +259,25 @@ function renderAlerts(alerts) {
   healthAlerts = alerts || [];
   $("#health-alerts").innerHTML = healthAlerts.map((a) => {
     const [title, detail] = alertText(a);
-    return `<div class="alert ${a.level === "warn" ? "warn" : ""} health-alert"><strong>${esc(title)}</strong>
+    const go = a.kind === "saida-hits" || a.kind === "saida"; // leva ao quadro de trafego de saida
+    return `<div class="alert ${a.level === "warn" ? "warn" : ""} health-alert${go ? " clickable" : ""}"${go
+      ? ' data-goto="egress" role="link" tabindex="0" title="abrir os detalhes em Ataques web → Tráfego de saída"' : ""}><strong>${esc(title)}</strong>
       <span>${esc(detail)}</span>${a.last_error && !a.stale ? `<span class="err">${esc(a.last_error)}</span>` : ""}</div>`;
   }).join("");
   updateTitle();
 }
+
+// clique no alerta de trafego de saida: abre Ataques web (pelo menos 24 h) e rola ate o quadro
+let egressFocus = false;
+function goToEgress() {
+  if (["1"].includes($("#http-hours").value)) $("#http-hours").value = "24";
+  egressFocus = true;
+  showTab("http");
+}
+$("#health-alerts").addEventListener("click", (ev) => { if (ev.target.closest("[data-goto=egress]")) goToEgress(); });
+$("#health-alerts").addEventListener("keydown", (ev) => {
+  if ((ev.key === "Enter" || ev.key === " ") && ev.target.closest("[data-goto=egress]")) { ev.preventDefault(); goToEgress(); }
+});
 
 // alerta mesmo com a aba em segundo plano: roteador fora, falha atual ou agente parado
 function updateTitle() {
@@ -1113,6 +1127,14 @@ function renderEgress(eg) {
     : `<tbody><tr><td class="empty">${eg.enabled ? "nenhuma conexão de saída para IP bloqueado no período" : "registro desligado"}</td></tr></tbody>`;
   $("#eg-hits").closest(".card").querySelectorAll(".alert").forEach((x) => x.remove());
   if (errors) $("#eg-hits").closest(".table-wrap").insertAdjacentHTML("beforebegin", errors);
+  if (egressFocus) {
+    egressFocus = false;
+    const card = $("#eg-hits").closest(".card");
+    card.classList.remove("flash");
+    void card.offsetWidth; // reinicia a animacao
+    card.classList.add("flash");
+    card.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 }
 
 // triagem por IA: sugestoes que o operador bloqueia ou descarta

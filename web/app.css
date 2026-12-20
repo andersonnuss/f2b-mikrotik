@@ -343,6 +343,10 @@ details.history ul { margin: 4px 0 0; padding-left: 16px; }
 /* alertas de saude (roteadores, fontes, fail2ban) */
 .health-alert { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
 .health-alert strong { white-space: nowrap; }
+.health-alert.clickable { cursor: pointer; }
+.health-alert.clickable:hover, .health-alert.clickable:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.card.flash { animation: card-flash 2s ease-out; scroll-margin-top: 110px; }
+@keyframes card-flash { 0%, 30% { box-shadow: 0 0 0 3px var(--bad); } 100% { box-shadow: 0 0 0 3px transparent; } }
 .health-alert .err { font-family: var(--mono); font-size: 12px; opacity: .85; word-break: break-word; }
 
 /* chips de filtro rapido (pais e provedor) */
