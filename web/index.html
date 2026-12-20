@@ -210,6 +210,11 @@
         <div class="table-wrap"><table class="table" id="hp-hits"></table></div>
       </div>
       <div class="card mt">
+        <h2>Tráfego de saída para IPs bloqueados <span class="muted small" id="eg-status"></span></h2>
+        <div class="table-wrap"><table class="table compact" id="eg-hits"></table></div>
+        <p class="muted small">Conexões que máquinas da rede (ou o próprio MikroTik) abriram <strong>para</strong> um IP da lista de bloqueio. Pode indicar máquina comprometida falando com quem atacou, ou um IP compartilhado (CDN, nuvem) que caiu no bloqueio. Só registra: nada é bloqueado na saída.</p>
+      </div>
+      <div class="card mt">
         <h2>Regras combinadas: atuações <span class="muted small">(bloqueou, teria bloqueado em observação, ou IP protegido)</span></h2>
         <div class="table-wrap"><table class="table" id="combo-hits"></table></div>
       </div>
@@ -333,6 +338,12 @@
               <option value="observar">só registrar (observação)</option>
             </select></label>
             <label>Bloquear por<input name="honeypot_block_time" class="mono" placeholder="ex.: 7d"></label>
+          </div>
+          <h2 class="mt">Tráfego de saída para IPs bloqueados <span class="muted small">(só registra)</span></h2>
+          <p class="muted small">O agente cria em cada MikroTik duas regras de firewall <span class="mono">action=log</span> (chains <span class="mono">forward</span> e <span class="mono">output</span>, <span class="mono">dst-address-list</span> = lista de bloqueio, só conexões novas), no topo da chain, com o comentário <span class="mono">f2b-agent saida p/ bloqueados</span>. Elas não bloqueiam nada. O agente lê o log do roteador pela API a cada 15 s e registra a máquina de origem (IP interno, antes do NAT), o destino, a porta e o motivo do bloqueio do destino. Desligar remove as regras.</p>
+          <div class="form-grid">
+            <label class="check-inline span-2"><input type="checkbox" name="egress_enabled"> registrar tráfego de saída para IPs bloqueados</label>
+            <label>Dias de registros guardados<input name="egress_retention_days" type="number" min="1" max="3650"></label>
           </div>
           <h2 class="mt">Histórico e auditoria</h2>
           <div class="form-grid">

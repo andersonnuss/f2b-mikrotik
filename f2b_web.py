@@ -581,6 +581,9 @@ class Panel:
                 continue
             if h["kind"] == "honeypot" and not self.agent.settings.get("honeypot_enabled"):
                 continue
+            if h["kind"] == "saida" and not (self.agent.settings.get("egress_enabled")
+                                             and routers.get(h["key"][len("egress:"):], {}).get("enabled")):
+                continue
             if h["fails"]:
                 alerts.append(dict(h, level="bad"))
             elif h["fails_6h"]:
@@ -592,6 +595,12 @@ class Panel:
             if src["enabled"] and stale and snap and time.time() - snap["fetched_at"] > stale:
                 alerts.append({"key": key, "kind": "fonte", "name": src["name"], "level": "bad", "stale": True,
                                "last_ok": snap["fetched_at"], "fails": 0, "fails_6h": 0, "last_error": ""})
+        if self.agent.settings.get("egress_enabled"):
+            t = self.store.egress_totals(int(time.time()) - 86400)
+            if t["n"]:
+                alerts.append({"key": "egress-hits", "kind": "saida-hits", "name": "", "level": "bad", "fails": 0,
+                               "fails_6h": 0, "last_error": "", "hits": t["n"], "sources": t["srcs"],
+                               "targets": t["dsts"], "last": t["last"]})
         return sorted(alerts, key=lambda x: (x["level"] != "bad", x["kind"], x["name"]))
 
     def health(self):
@@ -964,6 +973,7 @@ class Panel:
             "proxy_suspects": sorted({r["ip"] for r in detections + top if r["proxy"] in ("cloudflare", "privado")}),
             "ai": self.ai_info(since),
             "honeypot": self.honeypot_info(since),
+            "egress": self.egress_info(since),
             "combo_hits": [dict(h, country=self.country(h["ip"])) for h in self.store.combo_hits(since)],
         }
 
@@ -1020,6 +1030,18 @@ class Panel:
         return {"enabled": bool(s["honeypot_enabled"]), "port": s["honeypot_port"], "mode": s["honeypot_mode"],
                 "block_time": s["honeypot_block_time"], "bind": self.agent.honeypot_bind,
                 "health": all_health.get("honeypot"), "sensors": sensors, "totals": totals, "hits": hits}
+
+    # -- trafego de saida para IPs bloqueados ----------------------------------------------
+    def egress_info(self, since):
+        s = self.agent.settings
+        all_health = {h["key"]: h for h in self.store.health()}
+        routers = [{"id": r["id"], "name": r["name"], "health": all_health.get("egress:" + r["id"])}
+                   for r in self.agent.routers if r["enabled"]]
+        hits = self.store.egress_hits(since)
+        for h in hits:
+            h["country"] = self.country(h["dst"])
+        return {"enabled": bool(s["egress_enabled"]), "list_name": self.agent.list_name, "routers": routers,
+                "totals": self.store.egress_totals(since), "hits": hits}
 
     # -- regras combinadas ---------------------------------------------------------------
     def combos(self):

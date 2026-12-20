@@ -243,8 +243,11 @@ function renderOverview() {
 // ---------------------------------------------------------------------------
 function alertText(a) {
   const what = { roteador: `MikroTik ${a.name}`, fonte: `Fonte ${a.name}`, http: `Log HTTP ${a.name}`,
-    ia: "Triagem por IA", honeypot: "Honeypot" }[a.kind]
+    ia: "Triagem por IA", honeypot: "Honeypot", saida: `Registro de saída no MikroTik ${a.name}` }[a.kind]
     || "fail2ban deste servidor";
+  if (a.kind === "saida-hits") {
+    return ["Tráfego de saída para IP bloqueado", `${a.hits} conexão(ões) de ${a.sources} origem(ns) para ${a.targets} IP(s) bloqueado(s) nas últimas 24 h · última ${fmtTs(a.last)} · veja Ataques web → Tráfego de saída`];
+  }
   if (a.stale) return [`${what}: lista expirada`, `sem resposta desde ${fmtTs(a.last_ok)}; os IPs dela deixaram de valer`];
   if (a.level === "bad") {
     return [`${what} com falha`, `${a.fails} tentativa(s) seguida(s) sem sucesso${a.last_ok ? ` · último sucesso ${fmtTs(a.last_ok)}` : ""}`];
@@ -997,6 +1000,7 @@ function renderHttp() {
     }).join("") + "</tbody>";
   renderAi(d.ai);
   renderHoneypot(d.honeypot);
+  renderEgress(d.egress);
   $("#combo-hits").innerHTML = d.combo_hits.length
     ? "<thead><tr><th>quando</th><th>IP</th><th>país</th><th>regra combinada</th><th>resultado</th><th>detecções na janela</th><th>site (Host)</th><th>servidor</th></tr></thead><tbody>"
       + d.combo_hits.map((h) => {
@@ -1084,6 +1088,31 @@ function renderHoneypot(hp) {
           <td>${x.active && can("operador") && !shown.has(x.ip) && shown.add(x.ip) ? `<button type="button" class="btn small" data-act="http-release" data-ip="${esc(x.ip)}">Liberar</button>` : ""}</td></tr>`;
       }).join("") + "</tbody>"
     : `<tbody><tr><td class="empty">${hp.enabled || sensors.length ? "nenhuma conexão no período" : "honeypot desligado"}</td></tr></tbody>`;
+}
+
+// trafego de saida para IPs bloqueados: lido do log dos MikroTiks
+const endpoint = (ip, port) => `${ip.includes(":") && port ? `[${esc(ip)}]` : esc(ip)}${port ? `<span class="muted">:${port}</span>` : ""}`;
+function renderEgress(eg) {
+  if (!eg) return;
+  const t = eg.totals;
+  $("#eg-status").innerHTML = !eg.enabled ? "· desligado (Configurações → Tráfego de saída)"
+    : `· lista <span class="mono">${esc(eg.list_name)}</span> · ` + eg.routers.map((r) => `<span class="mono">${esc(r.name)}</span> `
+      + (r.health && r.health.fails ? `<span class="st st-bad" title="${esc(r.health.last_error)}">falhando</span>`
+        : r.health ? '<span class="st st-ok">registrando</span>' : "aguardando…")).join(", ")
+      + ` · ${t.n} conexão(ões) de ${t.srcs} origem(ns) para ${t.dsts} IP(s) no período`;
+  const failing = eg.enabled ? eg.routers.filter((r) => r.health && r.health.fails) : [];
+  const errors = failing.map((r) => `<div class="alert"><strong>${esc(r.name)}:</strong> ${esc(r.health.last_error)}</div>`).join("");
+  $("#eg-hits").innerHTML = eg.hits.length
+    ? "<thead><tr><th>quando</th><th>origem</th><th>destino</th><th>caminho</th><th>motivo do bloqueio</th><th class=\"num\">conexões</th></tr></thead><tbody>"
+      + eg.hits.map((x) => `<tr><td class="nowrap small">${fmtTs(x.ts)}${x.last_ts && x.last_ts !== x.ts ? `<div class="muted">até ${fmtTs(x.last_ts)}</div>` : ""}</td>
+          <td class="mono small nowrap">${endpoint(x.src, x.src_port)}${x.chain === "output" ? '<div class="muted">o próprio roteador</div>' : ""}</td>
+          <td class="nowrap"><button type="button" class="link mono" data-check="${esc(x.dst)}">${esc(x.dst)}</button>${x.dst_port ? `<span class="muted mono small">:${x.dst_port}</span>` : ""}
+            <div class="small"><span class="pill">${esc(x.proto)}</span> ${countryLabel(x.country)}</div></td>
+          <td class="mono small">${esc(x.router)}<div class="muted">${esc(x.in_if || "—")} → ${esc(x.out_if || "—")}</div></td>
+          <td class="small">${esc(x.reason)}</td><td class="num">${x.hits}</td></tr>`).join("") + "</tbody>"
+    : `<tbody><tr><td class="empty">${eg.enabled ? "nenhuma conexão de saída para IP bloqueado no período" : "registro desligado"}</td></tr></tbody>`;
+  $("#eg-hits").closest(".card").querySelectorAll(".alert").forEach((x) => x.remove());
+  if (errors) $("#eg-hits").closest(".table-wrap").insertAdjacentHTML("beforebegin", errors);
 }
 
 // triagem por IA: sugestoes que o operador bloqueia ou descarta

@@ -318,6 +318,28 @@ install -d -o f2bhp -m 700 ~f2bhp/.ssh
 
 **Remover o sensor:** exclua a fonte no painel e, no servidor remoto, `systemctl disable --now f2b-honeypot`, `rm /etc/systemd/system/f2b-honeypot.service`, `rm -r /opt/f2b-honeypot /var/log/f2b-honeypot` e `userdel -r f2bhp`.
 
+### Tráfego de saída para IPs bloqueados
+Uma máquina da rede que tenta falar **com** um IP que atacou você pode estar comprometida (malware procurando o servidor de comando). Também pode ser um IP compartilhado, de CDN ou nuvem, que caiu no bloqueio. Ligue em **Configurações → Tráfego de saída para IPs bloqueados**. Isso **só registra**: nada é bloqueado na saída.
+
+Com o registro ligado, o agente cria em cada MikroTik duas regras `action=log`, no topo das chains `forward` e `output`:
+```
+/ip firewall filter add chain=forward dst-address-list=fail2ban connection-state=new action=log log-prefix=f2b-out comment="f2b-agent saida p/ bloqueados"
+/ip firewall filter add chain=output  dst-address-list=fail2ban connection-state=new action=log log-prefix=f2b-out comment="f2b-agent saida p/ bloqueados"
+```
+- **Origem:** no `forward` a origem ainda é o IP **interno**, porque o masquerade vem depois. O registro mostra qual máquina abriu a conexão. A regra do `output` pega o próprio roteador (DNS, NTP, etc.).
+- **Volume:** `connection-state=new` gera uma linha por conexão.
+- **Leitura:** o agente lê o log do roteador pela API a cada 15 s (`/log print`). Não usa syslog nem abre porta nenhuma. O log de firewall vai para a memória do roteador na configuração padrão (tópico `info`). Se você mudou o **System → Logging**, inclua `topics=firewall action=memory`; o painel avisa quando falta.
+- **Manutenção das regras:** o agente as confere a cada 5 min e as corrige se forem alteradas ou desativadas. Desligar o registro as remove. Com IPv6 ligado, elas também são criadas em `/ipv6 firewall filter`.
+
+O que é registrado: quando, roteador, origem (IP:porta), destino (IP:porta e país), protocolo, interfaces de entrada e saída e **por que o destino está bloqueado** (jail, honeypot, blacklist...).
+- **Onde ver:** o quadro **Tráfego de saída** fica na aba Ataques web. Na visão geral, um alerta aparece enquanto houver registros nas últimas 24 h. O log do agente grava cada caso como `SAIDA PARA IP BLOQUEADO`.
+- **Agrupamento:** conexões iguais (mesma origem, destino e porta) lidas juntas viram uma linha com o total.
+- **Retenção:** 90 dias por padrão (configurável).
+
+Limitações:
+- Se o descarte da lista for feito em `/ip firewall raw` com `dst-address-list`, a conexão some antes do filtro e não aparece. A regra padrão do [mikrotik-setup.rsc](mikrotik-setup.rsc) usa `src-address-list`, o que não atrapalha.
+- Num site com NAT próprio antes do MikroTik, a origem vista é a do equipamento que faz esse NAT.
+
 ### Nginx atrás de proxy ou CDN (Cloudflare, balanceador)
 Nesse caso, o log grava o IP do **proxy**, e não o do visitante. Bloquear esse IP derrubaria o site para todo mundo. A aba Ataques web avisa quando vê IPs de proxy. Para o log gravar o IP real, use o módulo `real_ip` do nginx (no bloco `http`):
 ```nginx
@@ -555,6 +577,8 @@ sudo systemctl disable --now f2b-mikrotik f2b-mikrotik-web
 ```bash
 sudo python3 /opt/f2b-mikrotik/f2b_mikrotik.py --flush
 ```
+
+Se o registro de tráfego de saída estiver ligado, desligue-o no painel antes, para o agente tirar as regras de log dos MikroTiks. Ou remova-as à mão: `/ip firewall filter remove [find comment="f2b-agent saida p/ bloqueados"]`.
 
 ## Observações
 

@@ -82,6 +82,9 @@ SETTINGS = {
     "honeypot_port": ("ports", "8888", None, None, "portas do honeypot (ex.: 8888, 2323, 3389)"),
     "honeypot_mode": ("choice", "bloquear", ("observar", "bloquear"), None, "honeypot: bloquear ou so registrar"),
     "honeypot_block_time": ("duration", "7d", None, None, "bloqueio de quem conecta no honeypot (ex.: 7d)"),
+    # trafego de saida para IPs bloqueados (f2b_egress.py): regra de log nos MikroTiks, so registra
+    "egress_enabled": ("bool", False, None, None, "registrar trafego de saida para IPs bloqueados"),
+    "egress_retention_days": ("int", 90, 1, 3650, "dias de registros de trafego de saida"),
 }
 HEALTH_WINDOW = 86400  # falhas recentes guardadas por roteador/fonte (para o alerta de instabilidade)
 SENSOR_USER = "f2bhp"  # usuario do honeypot remoto (f2b_sensor.SENSOR_USER)
@@ -256,6 +259,12 @@ class ConfigStore:
                 host TEXT NOT NULL DEFAULT '');
             CREATE INDEX IF NOT EXISTS combo_hits_ts ON combo_hits (ts);
             CREATE INDEX IF NOT EXISTS combo_hits_ip ON combo_hits (ip, combo_id);
+            CREATE TABLE IF NOT EXISTS egress_hits (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                router TEXT NOT NULL, chain TEXT NOT NULL DEFAULT '', src TEXT NOT NULL, src_port INTEGER,
+                dst TEXT NOT NULL, dst_port INTEGER, proto TEXT NOT NULL DEFAULT '', in_if TEXT NOT NULL DEFAULT '',
+                out_if TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', hits INTEGER NOT NULL DEFAULT 1,
+                last_ts INTEGER);
+            CREATE INDEX IF NOT EXISTS egress_hits_ts ON egress_hits (ts);
             CREATE TABLE IF NOT EXISTS http_blocks (ip TEXT PRIMARY KEY, rule TEXT NOT NULL, server TEXT NOT NULL,
                 created_at INTEGER, last_at INTEGER, release_at INTEGER, cycles INTEGER NOT NULL DEFAULT 1,
                 ended INTEGER NOT NULL DEFAULT 0, released_by TEXT, released_at INTEGER);
@@ -1037,6 +1046,26 @@ class ConfigStore:
             sql += " AND ip = ?"
             args.append(ip)
         return self.query(sql + " ORDER BY id DESC LIMIT ?", tuple(args) + (limit,))
+
+    # -- trafego de saida para IPs bloqueados (f2b_egress.py) --------------------------
+    def egress_add(self, rows):
+        with self._tx() as db:
+            db.executemany("INSERT INTO egress_hits (ts, router, chain, src, src_port, dst, dst_port, proto, in_if, "
+                           "out_if, reason, hits, last_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           [(r["ts"], r["router"], r["chain"], r["src"], r["src_port"], r["dst"], r["dst_port"],
+                             r["proto"], r["in_if"][:40], r["out_if"][:40], r["reason"][:200], r["hits"],
+                             r.get("last_ts") or r["ts"]) for r in rows])
+
+    def egress_hits(self, since, limit=300):
+        return self.query("SELECT * FROM egress_hits WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT ?", (since, limit))
+
+    def egress_totals(self, since):
+        return self.query("SELECT COALESCE(SUM(hits), 0) AS n, COUNT(DISTINCT src) AS srcs, COUNT(DISTINCT dst) AS dsts, "
+                          "MAX(COALESCE(last_ts, ts)) AS last FROM egress_hits WHERE ts >= ?", (since,))[0]
+
+    def egress_purge(self, days):
+        with self.lock:
+            return self.db.execute("DELETE FROM egress_hits WHERE ts < ?", (now() - days * 86400,)).rowcount
 
     def combo_hit_add(self, hit):
         """Registro das atuacoes: bloqueado, observado (teria bloqueado) ou protegido."""

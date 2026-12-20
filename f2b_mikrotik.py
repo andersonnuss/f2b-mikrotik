@@ -56,13 +56,16 @@ import threading
 import time
 
 import f2b_ai
+import f2b_egress
 import f2b_honeypot
 import f2b_http
 import f2b_sensor
 import f2b_sources
 import f2b_store
 
-__version__ = "2.14.1"
+__version__ = "2.15"
+EGRESS_POLL = 15  # leitura do log dos MikroTiks (trafego de saida para IPs bloqueados)
+EGRESS_RULES_EVERY = 300  # confere as regras de log nos roteadores
 SENSOR_SEEN = 3000  # conexoes lembradas por sensor (o tail rele no maximo 1000 ao reconectar)
 
 log = logging.getLogger("f2b-mikrotik")
@@ -603,6 +606,10 @@ class Agent:
         self._sensor_conn = {}  # id da fonte -> erro da leitura por SSH (None = conectado)
         self._sensor_ports = {}  # id da fonte -> {porta: (ts, erro)} informado pelo proprio sensor
         self._sensor_health = {}  # id da fonte -> ultimo problema gravado (so grava quando muda)
+        self._desired_now = {}  # ultimo "o que deve estar bloqueado" (motivo de um destino bloqueado)
+        self._egress_last = {}  # id do roteador -> ultimo .id lido do /log (persistido no meta)
+        self._egress_checked = {}  # id do roteador -> (monotonico, configuracao) da ultima conferencia das regras
+        self._egress_cleanup = set()  # roteadores dos quais ainda falta tirar as regras (monitor desligado)
         self.reload(force=True)
 
     # -- configuracao do banco ------------------------------------------------------
@@ -1360,6 +1367,133 @@ class Agent:
         else:
             self._clear_error(key, "honeypot remoto [%s] conectado" % src["name"])
 
+    # -- trafego de saida para IPs bloqueados (f2b_egress.py) ---------------------------
+    def _block_reason(self, ip):
+        """Por que um destino esta na address-list: origens do bloqueio, ou entrada manual."""
+        desired = self._desired_now or {}
+        hit = desired.get(ip)
+        if hit is None:
+            try:
+                addr = ipaddress.ip_address(ip)
+            except ValueError:
+                addr = None
+            for entry, jails in desired.values():
+                if addr is not None and is_network(entry) and entry.version == addr.version and addr in entry:
+                    hit = (entry, jails)
+                    break
+        if hit is not None:
+            return ",".join(sorted(hit[1])) or "bloqueado"
+        return "entrada manual na lista %s" % self.list_name
+
+    def _egress_loop(self):
+        saved = self.store.get_meta_json("egress_last", {}) or {}
+        self._egress_last = {k: int(v) for k, v in saved.items() if isinstance(v, int)}
+        was_on = None
+        while not self._stop:
+            on = bool(self.settings.get("egress_enabled"))
+            if on != was_on:
+                self._egress_checked = {}
+                # desligado (ou partida ja desligado): tira as regras de todos os roteadores, uma vez
+                self._egress_cleanup = set() if on else {r["id"] for r in self.routers if r["enabled"]}
+                if not on:
+                    for r in self.routers:
+                        self.store.health_delete("egress:" + r["id"])
+                was_on = on
+            for router in list(self.routers):
+                if self._stop:
+                    break
+                if not router["enabled"]:
+                    continue
+                if on:
+                    self.egress_poll(router)
+                elif router["id"] in self._egress_cleanup:
+                    try:
+                        with self.api(router) as api:
+                            done = f2b_egress.ensure_rules(api.talk, (4, 6), self.list_name,
+                                                           f2b_egress.rule_comment(self.prefix), False, RouterOSTrap)
+                        self._egress_cleanup.discard(router["id"])
+                        if done:
+                            log.info("trafego de saida: regras de log removidas do MikroTik [%s]", router["name"])
+                            self.audit("agente.saida_regras", router["name"], {"alteracoes": done})
+                    except (RouterOSError, OSError) as e:
+                        log.debug("trafego de saida: MikroTik [%s] indisponivel para tirar as regras: %s",
+                                  router["name"], e)
+            for _ in range(EGRESS_POLL * 2):
+                if self._stop:
+                    break
+                time.sleep(0.5)
+
+    def egress_poll(self, router):
+        """Confere as regras de log (a cada 5 min ou quando a lista muda) e le as linhas novas do log."""
+        key = "egress:" + router["id"]
+        name = router["name"]
+        comment = f2b_egress.rule_comment(self.prefix)
+        cfg = (self.list_name, tuple(self.families))
+        try:
+            with self.api(router) as api:
+                last = self._egress_checked.get(router["id"])
+                if last is None or last[1] != cfg or time.monotonic() - last[0] >= EGRESS_RULES_EVERY:
+                    done = f2b_egress.ensure_rules(api.talk, self.families, self.list_name, comment, True, RouterOSTrap)
+                    if done:
+                        log.info("trafego de saida: regras de log no MikroTik [%s]: %s", name, ", ".join(done))
+                        self.audit("agente.saida_regras", name, {"alteracoes": done})
+                    logging_rows, _ = api.talk(["/system/logging/print"])
+                    if not f2b_egress.memory_logs_firewall(logging_rows):
+                        raise RouterOSTrap("o log de firewall nao vai para a memoria do roteador: em System > Logging "
+                                           "inclua uma regra topics=firewall action=memory")
+                    self._egress_checked[router["id"]] = (time.monotonic(), cfg)
+                rows, _ = api.talk(["/log/print", "=.proplist=.id,time,topics,message"])
+        except RouterOSTrap as e:
+            self._egress_checked.pop(router["id"], None)
+            self._health(key, "saida", name, str(e))
+            log.warning("trafego de saida: MikroTik [%s]: %s", name, e)
+            return
+        except (RouterOSError, OSError) as e:  # roteador fora: o alerta do proprio roteador ja aparece
+            log.debug("trafego de saida: MikroTik [%s] indisponivel: %s", name, e)
+            return
+        self._health(key, "saida", name)
+        fresh, top = f2b_egress.new_lines(rows, self._egress_last.get(router["id"]))
+        if top != self._egress_last.get(router["id"]):
+            self._egress_last[router["id"]] = top
+            try:
+                self.store.set_meta("egress_last", json.dumps(self._egress_last))
+            except sqlite3.Error as e:
+                log.debug("falha ao gravar o ultimo log lido: %s", e)
+        self.on_egress_lines(router, fresh)
+
+    def on_egress_lines(self, router, lines):
+        """Linhas novas do log do roteador -> registros (agrupados por origem, destino e porta)."""
+        now = int(time.time())
+        groups = {}
+        for line in lines:
+            if "firewall" not in line.get("topics", ""):
+                continue
+            hit = f2b_egress.parse_line(line.get("message", ""))
+            if hit is None:
+                continue
+            ts = f2b_egress.parse_time(line.get("time", ""), now)
+            k = (hit["chain"], hit["src"], hit["dst"], hit["dst_port"], hit["proto"])
+            if k in groups:
+                g = groups[k]
+                g["hits"] += 1
+                g["ts"], g["last_ts"] = min(g["ts"], ts), max(g["last_ts"], ts)
+            else:
+                groups[k] = dict(hit, ts=ts, last_ts=ts, hits=1, router=router["name"],
+                                 reason=self._block_reason(hit["dst"]))
+        if not groups:
+            return []
+        rows = sorted(groups.values(), key=lambda r: r["ts"])
+        for r in rows:
+            log.warning("SAIDA PARA IP BLOQUEADO no MikroTik [%s]: %s%s -> %s%s %s (%s, %s) %dx; bloqueado por: %s",
+                        r["router"], r["src"], ":%s" % r["src_port"] if r["src_port"] else "", r["dst"],
+                        ":%s" % r["dst_port"] if r["dst_port"] else "", r["proto"], r["chain"],
+                        "%s -> %s" % (r["in_if"], r["out_if"]), r["hits"], r["reason"])
+        try:
+            self.store.egress_add(rows)
+        except sqlite3.Error as e:
+            self._report_error("banco", "falha ao gravar o trafego de saida em %s: %s" % (self.store.path, e))
+        return rows
+
     def on_unban(self, key, jails, ts=None):
         """O fail2ban liberou um IP: mantem bloqueado no MikroTik pelo periodo de retencao."""
         if not f2b_store.parse_duration(self.settings["router_hold"]):
@@ -1562,6 +1696,7 @@ class Agent:
         """Reconciliacao completa com todos os roteadores. Retorna True se nao houve erros."""
         # se fail2ban e blacklist falharem, levanta excecao antes de tocar nos roteadores
         desired, f2b_ok = self._desired()
+        self._desired_now = desired
         if f2b_ok:
             self._clear_error("fontes", "fail2ban respondendo novamente")
         ok = f2b_ok
@@ -1765,6 +1900,7 @@ class Agent:
         threading.Thread(target=self._watch_local_http, daemon=True, name="http-local").start()
         threading.Thread(target=self._ai_loop, daemon=True, name="ia").start()
         threading.Thread(target=self._own_ips_loop, daemon=True, name="ips-saida").start()
+        threading.Thread(target=self._egress_loop, daemon=True, name="trafego-saida").start()
         self._sync_http_sources()
         self._sync_honeypot()
         self.audit("agente.iniciado", __version__, {"roteadores": self.describe_routers()})
@@ -1809,6 +1945,7 @@ class Agent:
                         next_purge = now + 3600
                         self.store.audit_purge(int(self.settings["audit_retention_days"]))
                         self.store.http_purge(int(self.settings["http_retention_days"]))
+                        self.store.egress_purge(int(self.settings["egress_retention_days"]))
                         if self.events is not None and self.events_retention > 0:
                             self.events.purge(self.events_retention)
                 except sqlite3.Error as e:
