@@ -121,6 +121,7 @@ function showTab(name) {
   if (name === "stats") loadStats();
   if (name === "sources") loadSources();
   if (name === "http") loadHttp();
+  if (name === "countries") loadCountries();
   if (name === "settings") loadSettings();
   if (name === "users") loadUsers();
   if (name === "audit") loadAudit();
@@ -243,7 +244,8 @@ function renderOverview() {
 // ---------------------------------------------------------------------------
 function alertText(a) {
   const what = { roteador: `MikroTik ${a.name}`, fonte: `Fonte ${a.name}`, http: `Log HTTP ${a.name}`,
-    ia: "Triagem por IA", honeypot: "Honeypot", saida: `Registro de saída no MikroTik ${a.name}` }[a.kind]
+    ia: "Triagem por IA", honeypot: "Honeypot", saida: `Registro de saída no MikroTik ${a.name}`,
+    paises: `Bloqueio de países no MikroTik ${a.name}` }[a.kind]
     || "fail2ban deste servidor";
   if (a.kind === "saida-hits") {
     return ["Tráfego de saída para IP bloqueado", `${a.hits} conexão(ões) de ${a.sources} origem(ns) para ${a.targets} IP(s) bloqueado(s) nas últimas 24 h · última ${fmtTs(a.last)} · clique para ver os detalhes`];
@@ -717,6 +719,13 @@ function renderCheck(c) {
   facts.push(`País: ${c.is_network ? "da rede: " : ""}${countryLabel(ci.cc)}`
     + (geoSource ? ` <span class="muted small">(${geoSource})</span>` : "")
     + (ci.asn || ci.as_name ? ` · provedor: ${esc([ci.asn, ci.as_name].filter(Boolean).join(" "))}` : ""));
+  if (c.country_block) {
+    facts.push(`<strong>Bloqueio de países:</strong> conexões novas vindas ${c.is_network ? "desta rede" : "deste IP"} são barradas nos MikroTiks (${countryLabel(c.country_block)}).`);
+    if (cls === "free") {
+      cls = "blocked";
+      title = `${esc(c.query)} é barrado pelo bloqueio de países`;
+    }
+  }
   if (c.honeypot && c.honeypot.length) {
     facts.push(`<strong>Conectou no honeypot</strong> ${c.honeypot.length === 5 ? "5 ou mais vezes" : `${c.honeypot.length} vez(es)`}, a última em ${fmtTs(c.honeypot[0].ts)} (porta ${c.honeypot[0].port}, ${esc(c.honeypot[0].protocol)}${c.honeypot[0].host ? `, ${esc(c.honeypot[0].host)}` : ""}).`);
   }
@@ -2274,6 +2283,137 @@ pform.addEventListener("submit", async (ev) => {
 $("#logout").addEventListener("click", async () => {
   try { await api("/api/logout", { method: "POST" }); } catch (_) { /* ja saiu */ }
   location.replace("/login");
+});
+
+// ---------------------------------------------------------------------------
+// bloqueio de paises
+// ---------------------------------------------------------------------------
+let cbData = null;
+let cbSel = new Set();   // marcados na tela (podem ainda nao estar salvos)
+let cbDirty = false;
+let cbTimer = null;
+const CB_LARGE = 20000;  // acima disto roteadores pequenos (hEX, RB750) podem sofrer
+
+async function loadCountries() {
+  clearTimeout(cbTimer);
+  try {
+    cbData = await api("/api/countries");
+    $("#cb-error").innerHTML = "";
+    if (!cbDirty) {
+      cbSel = new Set(cbData.selected);
+      $("#cb-enabled").checked = cbData.enabled;
+    }
+    renderCountries();
+    $("#cb-pick").disabled = !(cbData.ready && cbData.own_ready); // antes disso o pais da rede e desconhecido
+    renderCountryStatus();
+  } catch (e) {
+    $("#cb-error").innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+  }
+  // acompanha a carga nos roteadores (e o download das tabelas na primeira vez)
+  if (currentTab === "countries") cbTimer = setTimeout(() => { if (currentTab === "countries") loadCountries(); }, 10000);
+}
+
+const nf = (n) => Number(n).toLocaleString("pt-BR");
+function renderCountryStatus() {
+  const d = cbData;
+  $("#count-countries").textContent = d.enabled ? d.selected.length : "";
+  $("#cb-state").innerHTML = d.enabled ? '<span class="st st-ok">ligado</span>' : '<span class="st">desligado</span>';
+  const notes = [];
+  if (!d.ready) {
+    notes.push(`<div class="alert warn">${d.geo_error ? `Não foi possível baixar as tabelas de países: ${esc(d.geo_error)}` : "Baixando as tabelas de países (cerca de 1 minuto)…"}</div>`);
+  }
+  $("#cb-routers").innerHTML = notes.join("") + d.routers.map((r) => {
+    const s = r.status;
+    let text = d.enabled ? "aguardando o agente…" : "sem bloqueio de países";
+    if (s && s.error) text = `<span class="st st-bad">falha</span> ${esc(s.error)}`;
+    else if (s && s.progress) text = `<span class="st st-info">carregando</span> <span class="mono">${esc(s.progress)}</span>`;
+    else if (s && s.lists) {
+      const rows = Object.values(s.lists);
+      text = `<span class="st st-ok">aplicado</span> ${rows.length} país(es), ${nf(rows.reduce((a, x) => a + x.entries, 0))} redes, ${nf(rows.reduce((a, x) => a + x.packets, 0))} pacotes barrados · conferido ${fmtTs(s.ts)}`;
+    }
+    return `<div class="small"><strong>${esc(r.name)}:</strong> ${text}</div>`;
+  }).join("");
+}
+
+function countryRisk(r) {
+  const out = [];
+  if (r.risk && r.risk.wci !== undefined) out.push(`<span class="pill bad">crime cibernético: ${r.risk.wci ? `${r.risk.wci}º` : "entre os 10"}</span>`);
+  if (r.risk && r.risk.ddos) out.push(`<span class="pill warn">origem de DDoS: ${esc(r.risk.ddos)}</span>`);
+  if (r.own.length) out.push(`<span class="pill info" title="${esc(r.own.join("\n"))}">sua rede está aqui</span>`);
+  if (r.impact) out.push(`<span class="pill info" title="${esc(r.impact)}">grande impacto</span>`);
+  return out.join(" ");
+}
+
+function renderCountries() {
+  if (!cbData) return;
+  const view = $("#cb-view").value;
+  const text = $("#cb-filter").value.trim().toLowerCase();
+  const dropped = {};
+  cbData.routers.forEach((r) => Object.entries((r.status && r.status.lists) || {}).forEach(([cc, x]) => { dropped[cc] = (dropped[cc] || 0) + x.packets; }));
+  const rows = cbData.countries.filter((r) => {
+    if (text) return r.cc.toLowerCase() === text || countryName(r.cc).toLowerCase().includes(text);
+    if (view === "selected") return cbSel.has(r.cc);
+    return view === "all" || r.risk || r.ips || cbSel.has(r.cc);
+  });
+  const rank = (r) => (r.risk ? (r.risk.wci || 50) : 99);
+  rows.sort((a, b) => (view === "all" ? 0 : (b.ips - a.ips) || (rank(a) - rank(b))) || countryName(a.cc).localeCompare(countryName(b.cc), "pt-BR"));
+  $("#cb-table").innerHTML = '<thead><tr><th>bloquear</th><th>país</th><th class="num" title="IPs distintos bloqueados pelo f2b-mikrotik nos últimos 30 dias">atacou você (30 dias)</th><th>risco</th><th class="num" title="entradas criadas no MikroTik">redes</th><th class="num">pacotes barrados</th></tr></thead><tbody>'
+    + (rows.map((r) => `<tr class="${cbSel.has(r.cc) ? "on" : ""}"><td><input type="checkbox" id="cb-${r.cc}" data-cc="${r.cc}" ${cbSel.has(r.cc) ? "checked" : ""}></td>
+      <td class="nowrap"><label for="cb-${r.cc}">${countryLabel(r.cc)} <span class="muted small mono">${r.cc}</span></label></td>
+      <td class="num">${r.ips ? `${nf(r.ips)} IP(s)` : '<span class="muted">—</span>'}</td><td>${countryRisk(r)}</td>
+      <td class="num">${nf(r.v4 + (cbData.ipv6 ? r.v6 : 0))}</td>
+      <td class="num">${dropped[r.cc] !== undefined ? nf(dropped[r.cc]) : '<span class="muted">—</span>'}</td></tr>`).join("")
+      || '<tr><td colspan="6" class="empty">nenhum país</td></tr>') + "</tbody>";
+  renderCountrySummary();
+}
+
+function renderCountrySummary() {
+  const total = cbData.countries.filter((r) => cbSel.has(r.cc)).reduce((a, r) => a + r.v4 + (cbData.ipv6 ? r.v6 : 0), 0);
+  $("#cb-summary").innerHTML = `${cbSel.size} país(es) marcado(s), ${nf(total)} redes em cada MikroTik`
+    + (total > CB_LARGE ? ` <span class="st st-warn">lista grande para roteador pequeno</span>` : "")
+    + (cbDirty ? ' · <strong>alterações não salvas</strong>' : "");
+}
+
+$("#cb-table").addEventListener("change", (ev) => {
+  const cc = ev.target.dataset.cc;
+  if (!cc) return;
+  if (ev.target.checked) cbSel.add(cc); else cbSel.delete(cc);
+  ev.target.closest("tr").classList.toggle("on", ev.target.checked);
+  cbDirty = true;
+  renderCountrySummary();
+});
+$("#cb-enabled").addEventListener("change", () => { cbDirty = true; if (cbData) renderCountrySummary(); });
+$("#cb-view").addEventListener("change", renderCountries);
+$("#cb-filter").addEventListener("input", renderCountries);
+$("#cb-pick").addEventListener("click", () => {
+  if (!cbData) return;
+  cbData.countries.filter((r) => r.risk && !r.own.length && !r.impact).forEach((r) => cbSel.add(r.cc));
+  cbDirty = true;
+  renderCountries();
+});
+$("#cb-none").addEventListener("click", () => { if (!cbData) return; cbSel.clear(); cbDirty = true; renderCountries(); });
+$("#cb-save").addEventListener("click", async () => {
+  if (!cbData) return;
+  const btn = $("#cb-save");
+  const body = { enabled: $("#cb-enabled").checked, countries: [...cbSel] };
+  if (!body.enabled && cbSel.size && !cbData.enabled
+      && confirm("O bloqueio está desligado. Ligar agora com os países marcados?\n\nCancelar = só guardar a seleção.")) body.enabled = true;
+  btn.disabled = true;
+  try {
+    let res = await api("/api/countries", { method: "PUT", body });
+    if (res.confirm) {
+      const why = res.confirm.map((r) => `${countryName(r.cc)}:\n${[r.impact, r.own.length ? `é o país de ${r.own.join("; ")}. Esses IPs continuam liberados, mas clientes, colegas e serviços de lá deixam de conectar` : ""].filter(Boolean).join("\n")}`).join("\n\n");
+      if (!confirm(`Atenção antes de bloquear:\n\n${why}\n\nBloquear mesmo assim?`)) return;
+      res = await api("/api/countries", { method: "PUT", body: { ...body, confirm: true } });
+    }
+    cbDirty = false;
+    toast(!body.enabled ? "Seleção salva. O bloqueio de países está desligado." : "Salvo. O agente aplica nos MikroTiks em segundos (listas grandes levam mais).");
+    await loadCountries();
+  } catch (e) {
+    $("#cb-error").innerHTML = `<div class="alert">${esc(e.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 // ---------------------------------------------------------------------------

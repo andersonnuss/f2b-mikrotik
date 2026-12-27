@@ -340,6 +340,29 @@ Limitações:
 - Se o descarte da lista for feito em `/ip firewall raw` com `dst-address-list`, a conexão some antes do filtro e não aparece. A regra padrão do [mikrotik-setup.rsc](mikrotik-setup.rsc) usa `src-address-list`, o que não atrapalha.
 - Num site com NAT próprio antes do MikroTik, a origem vista é a do equipamento que faz esse NAT.
 
+### Bloqueio de países
+Na aba **Países** (só administrador), marque os países, ligue o bloqueio e salve. O agente baixa as redes de cada país das tabelas oficiais dos cinco RIRs, atualizadas toda semana, e aplica em todos os MikroTiks. **Não é preciso criar regra à mão.**
+
+O que o agente cria em cada roteador:
+- **Uma address-list por país**, como `f2b-pais-RU`. As entradas são dinâmicas (validade de 30 dias, renovada pelo agente): ficam só na memória, sem gastar a flash nem inchar o backup. Não inclua entradas à mão nessas listas, porque o agente as remove.
+- **A lista `f2b-pais-liberados`**, com a whitelist, os IPs da própria rede e a Cloudflare. Eles passam sempre, mesmo registrados num país bloqueado.
+- **A chain `f2b-paises`** no `/ip firewall filter` (libera a lista acima e depois descarta uma lista por país) e um `jump` para ela no topo de `input` e `forward`, só com `connection-state=new`.
+
+O bloqueio vale para conexões **iniciadas** de lá para cá. A sua rede continua acessando sites desses países. Por isso a regra fica no `filter`, e não no `raw`, que descartaria também as respostas.
+
+**Confirmações:** o painel pede confirmação para bloquear o país da sua rede, de um IP da whitelist ou de quem está usando o painel, e também os EUA, porque Google, Microsoft, Amazon e a validação do Let's Encrypt conectam de lá.
+
+**Como escolher:** a tabela mostra quantos IPs de cada país atacaram você nos últimos 30 dias (a melhor guia) e referências públicas de risco: o World Cybercrime Index e os relatórios de DDoS da Cloudflare. O botão **Marcar os de maior risco** deixa de fora o país da sua rede e os EUA.
+
+**Tamanho das listas:** a Rússia tem cerca de 8.700 redes IPv4 e a China, 5.500. Acima de 20 mil o painel avisa, porque roteadores pequenos podem sofrer. O agente interrompe a carga se a memória livre do roteador cair abaixo de 16 MB.
+
+**Funcionamento:** o agente confere as regras e as quantidades a cada 5 min. Depois de um reinício do roteador, as listas voltam nesse prazo. Se o agente ficar parado por mais de 20 a 30 dias, as entradas vencem e o bloqueio de países deixa de valer. Desligar o bloqueio, ou usar `--flush`, remove tudo.
+
+**Limites:**
+- O país é o de registro do bloco de IPs. Quem ataca por VPN ou nuvem em outro país não é pego.
+- Quem é barrado aqui não chega ao honeypot nem aos logs, então as detecções desses países diminuem.
+- Conexões já abertas continuam até terminar.
+
 ### Nginx atrás de proxy ou CDN (Cloudflare, balanceador)
 Nesse caso, o log grava o IP do **proxy**, e não o do visitante. Bloquear esse IP derrubaria o site para todo mundo. A aba Ataques web avisa quando vê IPs de proxy. Para o log gravar o IP real, use o módulo `real_ip` do nginx (no bloco `http`):
 ```nginx
@@ -455,6 +478,7 @@ As credenciais ficam no `config.ini` e não no painel pelo mesmo motivo dos cami
 - **Estatísticas:** bloqueios e desbloqueios por hora (24 h e 7 dias) ou por dia (30 dias, 90 dias e 1 ano), com filtro de país e de jail no gráfico. Os bloqueios aparecem empilhados por **motivo**, cada um com a sua cor: fail2ban (SSH e outras jails), ataques web, regras combinadas, honeypot e blacklist. Os desbloqueios ficam em cinza ao lado. A legenda mostra o total de cada motivo no período, e o tooltip e a tabela, o detalhe de cada hora ou dia. Também os IPs mais bloqueados, os bloqueios por país e por jail, e os últimos eventos.
 - **Roteadores:** cadastrar, editar, testar a conexão e excluir MikroTiks. Todos recebem os mesmos bloqueios.
 - **Ataques web:** detecções nos logs do nginx, regras, sugestões da triagem por IA, logs acompanhados, IPs bloqueados por ataque web (com o botão **Liberar**), os IPs com mais detecções e as últimas detecções, com filtros por período, regra, servidor e texto. Veja [Ataques web](#ataques-web-logs-do-nginx).
+- **Países:** escolher os países bloqueados e ver a situação em cada MikroTik. Veja [Bloqueio de países](#bloqueio-de-países).
 - **Fontes:** cadastrar, testar e excluir as [fontes externas](#fontes-externas-outros-servidores-com-fail2ban) e os logs do nginx de outros servidores, com a situação de cada um e as instruções de acesso.
 - **Configurações:** intervalos, validade da entrada no roteador, jails replicadas, IPv6, **retenção no MikroTik**, retenção do histórico e da auditoria, fonte do país (RIRs ou ipinfo) e token do ipinfo, **ataques web** (ação de cada regra e limites) e **triagem por IA**. Também a **whitelist**, com inclusão e remoção, e os **logs HTTP desta máquina** (encontrados no nginx, ignorados e extras).
 - **Usuários:** cadastrar, editar (forma de acesso, e-mail, papel, nome, ativo, nova senha) e excluir usuários.

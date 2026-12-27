@@ -22,6 +22,7 @@ import sqlite3
 import threading
 import time
 
+import f2b_countries
 import f2b_honeypot
 
 ROLES = ("leitura", "operador", "admin")
@@ -85,6 +86,9 @@ SETTINGS = {
     # trafego de saida para IPs bloqueados (f2b_egress.py): regra de log nos MikroTiks, so registra
     "egress_enabled": ("bool", False, None, None, "registrar trafego de saida para IPs bloqueados"),
     "egress_retention_days": ("int", 90, 1, 3650, "dias de registros de trafego de saida"),
+    # bloqueio de paises (f2b_countries.py): uma address-list por pais em cada MikroTik
+    "country_enabled": ("bool", False, None, None, "bloqueio de paises ligado"),
+    "country_block": ("countries", [], None, None, "paises bloqueados (codigos ISO, ex.: RU, CN)"),
 }
 HEALTH_WINDOW = 86400  # falhas recentes guardadas por roteador/fonte (para o alerta de instabilidade)
 SENSOR_USER = "f2bhp"  # usuario do honeypot remoto (f2b_sensor.SENSOR_USER)
@@ -432,6 +436,11 @@ class ConfigStore:
                 value = sorted({str(i).strip() for i in items if str(i).strip()})
                 if len(value) > 50 or not all(LOG_PATH_RE.match(v) and ".." not in v.split("/") for v in value):
                     raise ValueError
+            elif kind == "countries":
+                try:
+                    value = f2b_countries.parse_codes(value)
+                except ValueError as e:
+                    raise StoreError("%s: %s" % (label, e))
             elif kind == "ports":
                 try:
                     value = f2b_honeypot.format_ports(value)

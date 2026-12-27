@@ -87,7 +87,14 @@ def build(dest=DEFAULT_FILE, urls=RIR_URLS, timeout=120):
     directory = os.path.dirname(dest)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    tmp = dest + ".tmp"
+    try:  # download truncado de um RIR: mantem a tabela boa (o bloqueio de paises depende dela)
+        with gzip.open(dest, "rt", encoding="ascii") as fh:
+            before = sum(1 for _ in fh) - 1
+    except (OSError, EOFError, ValueError):
+        before = 0
+    if len(merged) < before * 0.7:
+        raise ValueError("tabelas incompletas: %d faixas, antes eram %d" % (len(merged), before))
+    tmp = "%s.%d.tmp" % (dest, os.getpid())  # agente e painel podem atualizar ao mesmo tempo
     with gzip.open(tmp, "wt", encoding="ascii") as fh:
         fh.write("# f2b-mikrotik geo: versao\tinicio\tfim\tpais (fonte: RIRs, %s)\n" % time.strftime("%Y-%m-%d"))
         for fam, start, end, cc in merged:
@@ -272,6 +279,13 @@ class IpinfoLite:
             self.queued.discard(ip)
 
 
+def outdated(path):
+    try:
+        return time.time() - os.stat(path).st_mtime > MAX_AGE
+    except OSError:
+        return True
+
+
 class GeoUpdater(threading.Thread):
     """Mantem o arquivo atualizado em segundo plano (baixa se faltar ou tiver mais de 7 dias)."""
 
@@ -283,11 +297,7 @@ class GeoUpdater(threading.Thread):
 
     def run(self):
         while True:
-            try:
-                age = time.time() - os.stat(self.geo.path).st_mtime
-            except OSError:
-                age = None
-            if age is None or age > MAX_AGE:
+            if outdated(self.geo.path):
                 try:
                     n = build(self.geo.path)
                     log.info("geo: tabela de paises atualizada (%d faixas)", n)

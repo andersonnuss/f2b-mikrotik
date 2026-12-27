@@ -51,6 +51,7 @@
       <button type="button" role="tab" data-tab="overview" class="active">Visão geral</button>
       <button type="button" role="tab" data-tab="stats">Estatísticas</button>
       <button type="button" role="tab" data-tab="http">Ataques web <span class="count" id="count-http"></span></button>
+      <button type="button" role="tab" data-tab="countries" data-role="admin">Países <span class="count" id="count-countries"></span></button>
       <button type="button" role="tab" data-tab="routers" data-role="admin">Roteadores <span class="count" id="count-routers"></span></button>
       <button type="button" role="tab" data-tab="sources" data-role="admin">Fontes <span class="count" id="count-sources"></span></button>
       <button type="button" role="tab" data-tab="settings" data-role="admin">Configurações</button>
@@ -163,6 +164,33 @@
       </div>
       <div class="card mt"><h2>Últimos eventos</h2>
         <div class="table-wrap"><table class="table" id="recent-events"></table></div></div>
+    </section>
+
+    <section id="tab-countries" class="tab">
+      <div id="cb-error"></div>
+      <div class="card">
+        <h2>Bloqueio de países <span id="cb-state"></span></h2>
+        <p class="muted small">Barra as conexões <strong>iniciadas</strong> por IPs dos países marcados, em todos os MikroTiks. A sua rede continua acessando sites desses países. Whitelist, IPs da sua rede e Cloudflare passam sempre. O país é o de registro do bloco de IPs (tabelas oficiais dos RIRs, atualizadas toda semana): atacantes que usam VPN ou nuvem em outro país não são pegos.</p>
+        <div id="cb-routers"></div>
+      </div>
+      <div class="toolbar mt">
+        <select id="cb-view">
+          <option value="risk">maior risco e quem me atacou</option>
+          <option value="selected">marcados</option>
+          <option value="all">todos os países</option>
+        </select>
+        <input id="cb-filter" placeholder="buscar país ou código" spellcheck="false">
+        <button class="btn small" type="button" id="cb-pick" title="marca os da referência pública de risco, menos os da sua rede e os de grande impacto (EUA)">Marcar os de maior risco</button>
+        <button class="btn small" type="button" id="cb-none">Desmarcar todos</button>
+      </div>
+      <div class="table-wrap"><table class="table compact" id="cb-table"></table></div>
+      <div class="cb-save">
+        <label class="check-inline"><input type="checkbox" id="cb-enabled"> bloqueio ligado</label>
+        <span class="small" id="cb-summary"></span>
+        <span class="spacer"></span>
+        <button class="btn primary" type="button" id="cb-save">Salvar</button>
+      </div>
+      <p class="muted small">Risco: <strong>crime cibernético</strong> é a posição no <a href="https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0297312" target="_blank" rel="noopener">World Cybercrime Index</a> (Oxford, 2024), que mede onde ficam os criminosos, não de onde saem os ataques. <strong>Origem de DDoS</strong> vem dos relatórios da Cloudflare (<a href="https://blog.cloudflare.com/ddos-threat-report-2026-h1/" target="_blank" rel="noopener">1º semestre de 2026</a> e <a href="https://blog.cloudflare.com/ddos-threat-report-2025-q4/" target="_blank" rel="noopener">4º trimestre de 2025</a>). A coluna "atacou você" vem do seu histórico e é a melhor guia.</p>
     </section>
 
     <section id="tab-routers" class="tab">

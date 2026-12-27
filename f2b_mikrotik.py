@@ -56,14 +56,19 @@ import threading
 import time
 
 import f2b_ai
+import f2b_countries
 import f2b_egress
+import f2b_geo
 import f2b_honeypot
 import f2b_http
 import f2b_sensor
 import f2b_sources
 import f2b_store
 
-__version__ = "2.15.1"
+__version__ = "2.16"
+COUNTRY_CHECK = 300  # confere regras e quantidade de entradas do bloqueio de paises
+COUNTRY_RETRY = 60  # depois de uma falha
+COUNTRY_FULL = 86400  # compara entrada por entrada e renova a validade
 EGRESS_POLL = 15  # leitura do log dos MikroTiks (trafego de saida para IPs bloqueados)
 EGRESS_RULES_EVERY = 300  # confere as regras de log nos roteadores
 SENSOR_SEEN = 3000  # conexoes lembradas por sensor (o tail rele no maximo 1000 ao reconectar)
@@ -212,6 +217,37 @@ class RouterOSApi:
                 if trap is not None:
                     raise RouterOSTrap(trap)
                 return replies, attrs
+
+    def talk_many(self, commands):
+        """Envia varios comandos de uma vez e le as respostas. Retorna [None ou texto do erro] por comando.
+
+        Com milhares de entradas, esperar a resposta de cada uma levaria minutos em roteador remoto."""
+        if self.sock is None:
+            raise RouterOSError("nao conectado")
+        data = b""
+        for n, words in enumerate(commands):
+            for w in list(words) + [".tag=%d" % n]:
+                raw = w.encode("utf-8")
+                data += self._encode_len(len(raw)) + raw
+            data += b"\x00"
+        self.sock.sendall(data)
+        errors, pending = [None] * len(commands), len(commands)
+        while pending:
+            sentence = self._read_sentence()
+            if not sentence:
+                continue
+            kind = sentence[0]
+            if kind == "!fatal":
+                self.close()
+                raise RouterOSError("erro fatal do roteador: %s" % " ".join(sentence[1:]))
+            tag = next((w[5:] for w in sentence[1:] if w.startswith(".tag=")), "")
+            if not tag.isdigit() or int(tag) >= len(commands):
+                continue
+            if kind == "!trap":
+                errors[int(tag)] = next((w[9:] for w in sentence[1:] if w.startswith("=message=")), "erro")
+            elif kind == "!done":
+                pending -= 1
+        return errors
 
 
 # --------------------------------------------------------------------------- #
@@ -606,6 +642,8 @@ class Agent:
         self._sensor_conn = {}  # id da fonte -> erro da leitura por SSH (None = conectado)
         self._sensor_ports = {}  # id da fonte -> {porta: (ts, erro)} informado pelo proprio sensor
         self._sensor_health = {}  # id da fonte -> ultimo problema gravado (so grava quando muda)
+        self.geo_file = cfg["web"].get("geo_file", "").strip() or f2b_geo.DEFAULT_FILE
+        self._country_now = threading.Event()  # configuracao mudou: aplica ja
         self._desired_now = {}  # ultimo "o que deve estar bloqueado" (motivo de um destino bloqueado)
         self._egress_last = {}  # id do roteador -> ultimo .id lido do /log (persistido no meta)
         self._egress_checked = {}  # id do roteador -> (monotonico, configuracao) da ultima conferencia das regras
@@ -659,6 +697,7 @@ class Agent:
             except ValueError:
                 pass
         self.blacklist_entries = [e for e, _exp in blacklist]
+        self._country_now.set()
         self._ignored_logged.clear()
         if not first:
             log.info("configuracao atualizada pelo painel; roteadores: %s", self.describe_routers() or "nenhum")
@@ -1367,6 +1406,155 @@ class Agent:
         else:
             self._clear_error(key, "honeypot remoto [%s] conectado" % src["name"])
 
+    # -- bloqueio de paises (f2b_countries.py) --------------------------------------------
+    def country_allowed(self):
+        """{4: redes, 6: redes} que passam mesmo vindo de pais bloqueado: whitelist, IPs da rede e Cloudflare.
+        None enquanto os IPs da propria rede nunca foram descobertos (nada e bloqueado sem eles)."""
+        own = self.store.get_meta_json("own_ips")
+        if own is None:
+            return None
+        out = {4: set(), 6: set()}
+        for net in list(self.whitelist) + list(f2b_http.CLOUDFLARE) + [ipaddress.ip_network(i) for i in own.get("ips", {})]:
+            out[net.version].add(net)
+        return {fam: {str(n) for n in ipaddress.collapse_addresses(nets)} for fam, nets in out.items()}
+
+    def _country_loop(self):
+        state = {}  # id do roteador -> {"sig", "next", "full"}
+        cache = (None, {})  # (paises, mtime) -> redes
+        geo_retry = 0.0
+        while not self._stop:
+            self._country_now.wait(5)
+            self._country_now.clear()
+            try:
+                codes = list(self.settings["country_block"]) if self.settings["country_enabled"] else []
+                applied = self.store.get_meta_json("country_applied", {}) or {}
+                routers = [r for r in self.routers if r["enabled"]]
+                nets, allow, problem = {}, None, None
+                if codes:
+                    if f2b_geo.outdated(self.geo_file) and time.monotonic() >= geo_retry:
+                        geo_retry = time.monotonic() + 3600
+                        try:
+                            log.info("paises: baixando as tabelas dos RIRs")
+                            log.info("paises: %d faixas gravadas em %s", f2b_geo.build(self.geo_file), self.geo_file)
+                        except Exception as e:  # rede fora ou RIR fora do ar: segue com a tabela que tem
+                            log.warning("paises: nao foi possivel baixar as tabelas: %s", e)
+                    try:
+                        key = (tuple(codes), os.stat(self.geo_file).st_mtime)
+                        if key != cache[0]:
+                            cache = (key, f2b_countries.networks(self.geo_file, codes))
+                        nets = cache[1]
+                    except (OSError, EOFError, ValueError) as e:
+                        problem = "tabela de paises indisponivel: %s" % e
+                    allow = self.country_allowed()
+                    if allow is None:
+                        continue  # a descoberta dos IPs da rede roda na partida; tenta de novo em 5 s
+                for router in routers:
+                    if self._stop:
+                        break
+                    rid = router["id"]
+                    if not codes:
+                        if rid in applied:
+                            if time.monotonic() >= state.get(rid, {}).get("next", 0) or state[rid].get("sig") is not None:
+                                state[rid] = {"sig": None, "next": time.monotonic() + COUNTRY_RETRY}
+                                self._country_cleanup(router, applied[rid])
+                        continue
+                    if problem:
+                        self._health("paises:" + rid, "paises", router["name"], problem)
+                        continue
+                    sig = (cache[0], json.dumps([sorted(v) for v in allow.values()]), tuple(self.families),
+                           router["host"], router["port"])
+                    st = state.setdefault(rid, {"sig": None, "next": 0, "full": 0})
+                    now = time.monotonic()
+                    if st["sig"] == sig and now < st["next"]:
+                        continue
+                    full = st["sig"] != sig or now >= st.get("full", 0)
+                    ok = self.country_sync(router, codes, nets, allow, applied.get(rid) or {}, full)
+                    now = time.monotonic()
+                    st.update(sig=sig, next=now + (COUNTRY_CHECK if ok else COUNTRY_RETRY))
+                    if full:
+                        st["full"] = now + COUNTRY_FULL if ok else 0
+                if problem:
+                    for _ in range(COUNTRY_RETRY * 2):
+                        if self._stop or self._country_now.is_set():
+                            break
+                        time.sleep(0.5)
+            except Exception:
+                log.exception("erro inesperado no bloqueio de paises")
+                time.sleep(5)
+
+    def _country_meta(self, key, rid, value):
+        data = self.store.get_meta_json(key, {}) or {}
+        if value is None:
+            data.pop(rid, None)
+        else:
+            data[rid] = value
+        self.store.set_meta(key, json.dumps(data))
+
+    def country_sync(self, router, codes, nets, allow, before, full):
+        """Aplica os paises num roteador. Retorna True se deu certo."""
+        rid, name, started = router["id"], router["name"], time.time()
+        old, old_fams = set(before.get("ccs", [])), set(before.get("fams", []))
+        if full:  # antes de mexer: se cair no meio, a limpeza sabe o que pode ter ficado no roteador
+            self._country_meta("country_applied", rid, {"ccs": sorted(old | set(codes)),
+                                                        "fams": sorted(old_fams | set(self.families))})
+
+        def progress(text):
+            self._country_meta("country_status", rid, {"ts": int(time.time()), "progress": text})
+        lists, added, removed = {}, 0, 0
+        try:
+            with self.api(router) as api:
+                run = f2b_countries.RouterSync(api, self.prefix, RouterOSTrap, progress, lambda: self._stop)
+                for fam in self.families:
+                    wanted = {cc: nets.get((cc, fam), set()) for cc in codes}
+                    changes, out = run.apply(fam, wanted, allow[fam], old - set(codes), full)
+                    if changes:
+                        log.info("paises: regras IPv%d no MikroTik [%s]: %s", fam, name, ", ".join(changes))
+                    for cc, row in out.items():
+                        acc = lists.setdefault(cc, {"entries": 0, "packets": 0, "bytes": 0})
+                        for k in acc:
+                            acc[k] += row[k]
+                for fam in old_fams - set(self.families):  # IPv6 desligado depois
+                    run.cleanup(fam, old | set(codes))
+                added, removed = run.added, run.removed
+        except f2b_countries.Stopped:
+            return False
+        except (RouterOSError, OSError) as e:
+            err = str(e) or e.__class__.__name__
+            if isinstance(e, RouterOSTrap):  # roteador fora do ar ja tem o alerta dele
+                self._health("paises:" + rid, "paises", name, err)
+            self._country_meta("country_status", rid, {"ts": int(time.time()), "error": err})
+            log.warning("paises: falha no MikroTik [%s]: %s", name, err)
+            return False
+        self._country_meta("country_applied", rid, {"ccs": sorted(codes), "fams": sorted(self.families)})
+        self._country_meta("country_status", rid, {"ts": int(time.time()), "lists": lists})
+        self._health("paises:" + rid, "paises", name)
+        if added or removed:
+            log.info("paises: MikroTik [%s] com %s: +%d -%d redes em %d s", name, ", ".join(codes), added, removed,
+                     time.time() - started)
+            self.audit("agente.paises", name, {"paises": codes, "incluidas": added, "removidas": removed})
+        return True
+
+    def _country_cleanup(self, router, before):
+        """Bloqueio desligado: tira regras e listas do roteador. Tenta de novo se ele estiver fora do ar."""
+        rid, name = router["id"], router["name"]
+        try:
+            with self.api(router) as api:
+                run = f2b_countries.RouterSync(api, self.prefix, RouterOSTrap, stopped=lambda: self._stop)
+                for fam in before.get("fams", [4]):
+                    run.cleanup(fam, before.get("ccs", []))
+        except f2b_countries.Stopped:
+            return False
+        except (RouterOSError, OSError) as e:
+            log.warning("paises: nao foi possivel limpar o MikroTik [%s]: %s", name, e)
+            self._country_meta("country_status", rid, {"ts": int(time.time()), "error": "limpeza pendente: %s" % e})
+            return False
+        self._country_meta("country_applied", rid, None)
+        self._country_meta("country_status", rid, None)
+        self.store.health_delete("paises:" + rid)
+        log.info("paises: bloqueio removido do MikroTik [%s] (%d redes)", name, run.removed)
+        self.audit("agente.paises", name, {"paises": [], "removidas": run.removed})
+        return True
+
     # -- trafego de saida para IPs bloqueados (f2b_egress.py) ---------------------------
     def _block_reason(self, ip):
         """Por que um destino esta na address-list: origens do bloqueio, ou entrada manual."""
@@ -1770,9 +1958,15 @@ class Agent:
         return errors
 
     def flush(self):
+        applied = self.store.get_meta_json("country_applied", {}) or {}
         for router in self.routers:
             if not router["enabled"]:
                 continue
+            if router["id"] in applied:
+                if self.dry_run:
+                    log.info("[dry-run] REMOVERIA o bloqueio de paises do MikroTik [%s]", router["name"])
+                else:
+                    self._country_cleanup(router, applied[router["id"]])
             try:
                 with self.api(router) as api:
                     managed, _ = self._router_entries(api)
@@ -1901,6 +2095,7 @@ class Agent:
         threading.Thread(target=self._ai_loop, daemon=True, name="ia").start()
         threading.Thread(target=self._own_ips_loop, daemon=True, name="ips-saida").start()
         threading.Thread(target=self._egress_loop, daemon=True, name="trafego-saida").start()
+        threading.Thread(target=self._country_loop, daemon=True, name="paises").start()
         self._sync_http_sources()
         self._sync_honeypot()
         self.audit("agente.iniciado", __version__, {"roteadores": self.describe_routers()})

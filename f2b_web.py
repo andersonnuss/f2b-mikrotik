@@ -42,6 +42,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import f2b_countries  # noqa: E402
 import f2b_geo  # noqa: E402
 import f2b_google  # noqa: E402
 import f2b_http  # noqa: E402
@@ -201,6 +202,7 @@ class Panel:
         self.geo_file = web.get("geo_file").strip() or f2b_geo.DEFAULT_FILE
         self.ipinfo_url = web.get("ipinfo_url").strip() or None
         self.geo = self.geo_updater = self.ipinfo = None
+        self.country_sizes = f2b_countries.Sizes()
         self.google = f2b_google.GoogleAuth(web.get("google_client_id"), web.get("google_client_secret"),
                                             web.get("public_url"))
         self._geo_sig = None
@@ -218,10 +220,8 @@ class Panel:
         if sig == self._geo_sig:
             return
         self._geo_sig = sig
-        if s["geoip"] and self.geo is None:
-            self.geo = f2b_geo.GeoDB(self.geo_file)
-            self.geo_updater = f2b_geo.GeoUpdater(self.geo)
-            self.geo_updater.start()
+        if s["geoip"]:
+            self._start_geo()
         self.geo_enabled = bool(s["geoip"])
         if self.ipinfo is not None:
             self.ipinfo.disabled = True  # a thread antiga fica ociosa
@@ -238,6 +238,110 @@ class Panel:
                          s["geo_cache_days"])
             except (core.sqlite3.Error, OSError) as e:
                 log.error("geo: nao foi possivel abrir o cache do ipinfo: %s; usando so os RIRs", e)
+
+    def _start_geo(self):
+        if self.geo is None:
+            self.geo = f2b_geo.GeoDB(self.geo_file)
+            self.geo_updater = f2b_geo.GeoUpdater(self.geo)
+            self.geo_updater.start()
+        if not self.geo.ready:  # tabela ja no disco: carrega agora, sem esperar a thread
+            try:
+                self.geo.load()
+            except (OSError, EOFError, ValueError):
+                pass  # o GeoUpdater registra o erro
+
+    # -- bloqueio de paises -----------------------------------------------------------
+    def _rir_country(self, value):
+        """Pais pelas tabelas dos RIRs: e por elas (e nao pelo ipinfo) que o bloqueio de paises decide."""
+        self._start_geo()
+        return self.geo.lookup(value) if self.geo.ready else None
+
+    def _own_countries(self, client_ip=""):
+        """{cc: [de onde]}: paises da propria rede, da whitelist e de quem esta usando o painel."""
+        out = {}
+        own = (self.store.get_meta_json("own_ips", {}) or {}).get("ips", {})
+        for ip, origins in own.items():
+            out.setdefault(self._rir_country(ip), []).append("%s (%s)" % (ip, ", ".join(origins)))
+        for row in self.store.whitelist():
+            out.setdefault(self._rir_country(row["entry"]), []).append("whitelist: %s" % row["entry"])
+        if client_ip:
+            out.setdefault(self._rir_country(client_ip), []).append("seu acesso ao painel: %s" % client_ip)
+        out.pop(None, None)
+        return out
+
+    def countries(self, client_ip=""):
+        self.refresh()
+        s = self.agent.settings
+        self._start_geo()
+        try:
+            sizes = self.country_sizes.get(self.geo_file)
+        except (OSError, EOFError, ValueError) as e:
+            log.warning("tabela de paises invalida: %s", e)
+            sizes = {}
+        attacks = {}
+        for ip, n in self._events("SELECT ip, COUNT(*) FROM events WHERE kind = 'ban' AND ts >= ? GROUP BY ip",
+                                  (int(time.time()) - 30 * 86400,)):
+            cc = self._rir_country(ip)
+            if cc:
+                row = attacks.setdefault(cc, [0, 0])
+                row[0] += 1
+                row[1] += n
+        own = self._own_countries(client_ip)
+        selected = s["country_block"]
+        rows = [{"cc": cc, "v4": sizes.get(cc, [0, 0])[0], "v6": sizes.get(cc, [0, 0])[1],
+                 "ips": attacks.get(cc, [0, 0])[0], "bans": attacks.get(cc, [0, 0])[1],
+                 "risk": f2b_countries.RISK.get(cc), "own": own.get(cc, [])[:5],
+                 "impact": f2b_countries.HIGH_IMPACT.get(cc, "")}
+                for cc in sorted((set(sizes) | set(f2b_countries.RISK) | set(selected))
+                                 - set(f2b_countries.NOT_COUNTRIES))]
+        status = self.store.get_meta_json("country_status", {}) or {}
+        return {"enabled": bool(s["country_enabled"]), "selected": selected, "countries": rows,
+                "ipv6": bool(s["ipv6"]), "ready": bool(sizes) and self.geo.ready,
+                "own_ready": self.store.get_meta_json("own_ips") is not None, "updated": self.geo.updated_at(),
+                "geo_error": self.geo_updater.last_error,
+                "routers": [{"id": r["id"], "name": r["name"], "status": status.get(r["id"])}
+                            for r in self.agent.routers if r["enabled"]]}
+
+    def update_countries(self, data, who, ip):
+        """Grava a selecao. Pais da propria rede ou de grande impacto so com confirm=true."""
+        try:
+            codes = f2b_countries.parse_codes(data.get("countries") or [])
+        except ValueError as e:
+            raise ApiError(400, str(e))
+        enabled = data.get("enabled") is True
+        if enabled and not codes:
+            raise ApiError(400, "selecione pelo menos um país para ligar o bloqueio")
+        s = self.agent.settings
+        if enabled:  # sem isto nao da para saber qual e o pais da propria rede
+            self._start_geo()
+            if not self.geo.ready:
+                raise ApiError(409, "as tabelas de países ainda estão sendo baixadas; tente de novo em um minuto")
+            if self.store.get_meta_json("own_ips") is None:
+                raise ApiError(409, "o agente ainda não descobriu os IPs da sua rede; confira se ele está rodando "
+                                    "e tente de novo em um minuto")
+        if enabled and data.get("confirm") is not True:
+            new = [c for c in codes if not s["country_enabled"] or c not in s["country_block"]]
+            own = self._own_countries(ip)
+            risky = [{"cc": c, "own": own.get(c, [])[:5], "impact": f2b_countries.HIGH_IMPACT.get(c, "")}
+                     for c in new if c in own or c in f2b_countries.HIGH_IMPACT]
+            if risky:
+                return {"confirm": risky}
+        with self.write_lock:
+            diff = self.store.update_settings({"country_enabled": enabled, "country_block": codes}, who, ip)
+        self.refresh(force=True)
+        return {"changed": sorted(diff)}
+
+    def country_blocked(self, target):
+        """Codigo do pais, se conexoes novas deste IP/rede sao barradas pelo bloqueio de paises."""
+        s = self.agent.settings
+        if not s["country_enabled"] or target.version not in self.agent.families:
+            return None
+        cc = self._rir_country(target)
+        if cc not in s["country_block"]:
+            return None
+        net = ipaddress.ip_network(str(target), strict=False)
+        allow = (self.agent.country_allowed() or {}).get(net.version, ())
+        return None if any(net.subnet_of(ipaddress.ip_network(a)) for a in allow) else cc
 
     def routers(self):
         self.refresh()
@@ -581,6 +685,9 @@ class Panel:
                 continue
             if h["kind"] == "honeypot" and not self.agent.settings.get("honeypot_enabled"):
                 continue
+            if h["kind"] == "paises" and not (self.agent.settings.get("country_enabled")
+                                              and routers.get(h["key"][len("paises:"):], {}).get("enabled")):
+                continue
             if h["kind"] == "saida" and not (self.agent.settings.get("egress_enabled")
                                              and routers.get(h["key"][len("egress:"):], {}).get("enabled")):
                 continue
@@ -622,6 +729,7 @@ class Panel:
                   "desired": [], "routers": [], "country_info": self.country_info(target),
                   "history": self.history(target), "meta": self.meta(), "hold": None}
         own = (self.store.get_meta_json("own_ips", {}) or {}).get("ips", {})
+        result["country_block"] = self.country_blocked(target)
         result["own_ip"] = own.get(str(target)) if not core.is_network(target) else None
         if not core.is_network(target):
             web = next((r for r in self.store.http_blocks_active() if r["ip"] == str(target)), None)
@@ -1339,6 +1447,8 @@ class Panel:
                              else "login do claude do usuario"}}
 
     def update_settings(self, data, who, ip):
+        if any(str(k).startswith("country_") for k in data.get("values") or {}):
+            raise ApiError(400, "o bloqueio de países é alterado na aba Países")  # la ha as confirmacoes
         with self.write_lock:
             diff = self.store.update_settings(data.get("values") or {}, who, ip)
             released = []
@@ -1741,6 +1851,12 @@ class Handler(BaseHTTPRequestHandler):
         flush = q.get("flush", ["0"])[0] == "1"
         return self._json(200, _err(self.panel.delete_router, rid, flush, user["username"], self.ip))
 
+    def h_countries(self, _u, _q):
+        return self._json(200, self.panel.countries(self.ip))
+
+    def h_countries_put(self, user, _q):
+        return self._json(200, _err(self.panel.update_countries, self._body(), user["username"], self.ip))
+
     def h_settings(self, _u, _q):
         return self._json(200, self.panel.settings())
 
@@ -1857,6 +1973,8 @@ ROUTES = [
     ("POST", r"/api/routers/test", "admin", Handler.h_router_test),
     ("PUT", r"/api/routers/([0-9A-Za-z_-]+)", "admin", Handler.h_router_put),
     ("DELETE", r"/api/routers/([0-9A-Za-z_-]+)", "admin", Handler.h_router_del),
+    ("GET", r"/api/countries", "admin", Handler.h_countries),
+    ("PUT", r"/api/countries", "admin", Handler.h_countries_put),
     ("GET", r"/api/settings", "admin", Handler.h_settings),
     ("PUT", r"/api/settings", "admin", Handler.h_settings_put),
     ("GET", r"/api/users", "admin", Handler.h_users),
